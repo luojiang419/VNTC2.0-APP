@@ -57,6 +57,6 @@ Windows 和 Linux 各通过 31 项 VNT 核心单元测试。Windows 应用 Rust 
 
 Windows Release 受管文件构建完成。暂存的 `rust_lib_vnt_app.dll` 可加载，并保留了安装版本的全部 28 个导出符号。新版 `vnt_service.exe --validate-config` 通过。两份文件位于 `D:/tmp/vnt-p2p-lab-20261118/windows-stage`。
 
-同步前发现现有 `GameViewerServer` 正通过 VNT 虚拟地址进行远程连接。服务重启会中断该连接，本次保留了运行中的安装文件和服务。待远程会话结束后，可以备份同名文件、同步这两个受管文件、恢复服务，并复查服务连接、原配置版本和已加载的 DLL。
+2026 年 11 月 18 日 10:29（北京时间），应用户要求将这两个受管文件同步到 `C:/Program Files/VNT App`。替换前已备份旧文件并核对 SHA-256，备份位于 `D:/tmp/vnt-p2p-lab-20261118/windows-install-backup-20261118-102921`。同步后核对了两个安装文件的 SHA-256，并确认 VNT App 加载了新版 DLL。系统服务已恢复连接，虚拟 IP 为 `10.10.10.2`，配置版本与同步前一致。部署记录位于 `D:/tmp/vnt-p2p-lab-20261118/windows-deployment.json`。
 
 [CODEX_LONG_TASK_CONTINUE_V3]
