@@ -17,6 +17,7 @@ class ChatPresenceService {
   Timer? _cleanupTimer;
   List<ChatPresenceContext> _contexts = const [];
   String? _contextsSignature;
+  int? _transportPort;
   final Map<String, ChatPresenceAnnouncement> _announcements = {};
   void Function(Map<String, ChatPresenceAnnouncement>)? _onSnapshot;
 
@@ -26,6 +27,7 @@ class ChatPresenceService {
   Future<void> updateContexts({
     required List<ChatPresenceContext> contexts,
     required void Function(Map<String, ChatPresenceAnnouncement>) onSnapshot,
+    required int? transportPort,
   }) async {
     final nextContexts = contexts
         .where(
@@ -33,10 +35,12 @@ class ChatPresenceService {
         )
         .toList(growable: false);
     final nextSignature = _signatureForContexts(nextContexts);
-    final shouldBroadcastNow =
-        _socket == null || nextSignature != _contextsSignature;
+    final shouldBroadcastNow = _socket == null ||
+        nextSignature != _contextsSignature ||
+        transportPort != _transportPort;
     _contexts = nextContexts;
     _contextsSignature = nextSignature;
+    _transportPort = transportPort;
     _onSnapshot = onSnapshot;
 
     if (_contexts.isEmpty) {
@@ -58,6 +62,7 @@ class ChatPresenceService {
     _cleanupTimer = null;
     _contexts = const [];
     _contextsSignature = null;
+    _transportPort = null;
     _announcements.clear();
 
     final socket = _socket;
@@ -181,7 +186,7 @@ class ChatPresenceService {
             virtualIp: context.virtualIp,
             rooms: context.rooms,
             sentAtEpochMs: DateTime.now().millisecondsSinceEpoch,
-            transportPort: ChatConstants.transportPort,
+            transportPort: _transportPort,
           ).toJson(),
         ),
       );

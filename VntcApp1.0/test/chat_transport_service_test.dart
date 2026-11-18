@@ -229,6 +229,31 @@ void main() {
     }
   });
 
+  test('Windows 首选聊天端口被占用时通过备用端口传输报文', () async {
+    final occupied = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+    addTearDown(occupied.close);
+    final service = ChatTransportService(
+      transportPortCandidates: <int>[occupied.port, 0],
+    );
+    addTearDown(service.stop);
+    final received = Completer<ChatTransportPacket>();
+
+    await service.start(
+      onPacket: (packet, _) async => received.complete(packet),
+    );
+    final fallbackPort = service.listeningPort!;
+    expect(fallbackPort, isNot(occupied.port));
+    await ChatTransportService().sendPacket(
+      targetIp: InternetAddress.loopbackIPv4.address,
+      packet: const ChatTransportPacket(type: 'test'),
+      port: fallbackPort,
+    );
+    expect(
+      (await received.future.timeout(const Duration(seconds: 3))).type,
+      'test',
+    );
+  }, skip: !Platform.isWindows);
+
   test('聊天传输服务会并行探测候选端口并缓存可用端口', () async {
     final receiver = ChatTransportService();
     await receiver.start(

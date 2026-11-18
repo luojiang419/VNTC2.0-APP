@@ -6,6 +6,7 @@ class ChatFirewallService {
   Future<bool> syncRules({
     required bool enabled,
     required List<String> remoteCidrs,
+    required int? transportPort,
   }) async {
     if (!Platform.isWindows) {
       return false;
@@ -19,41 +20,43 @@ class ChatFirewallService {
     final executablePath = Platform.resolvedExecutable;
 
     final script = '''
-function Ensure-FirewallRule {
+\$ErrorActionPreference = 'Stop'
+function Sync-FirewallRule {
   param(
     [string]\$DisplayName,
-    [string]\$ProgramPath,
     [string]\$Protocol,
-    [int]\$LocalPort
+    [int]\$LocalPort,
+    [bool]\$Enabled
   )
 
-  if (-not (Get-NetFirewallRule -DisplayName \$DisplayName -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -DisplayName \$DisplayName -Direction Inbound -Action Allow -Profile Any -Protocol \$Protocol -LocalPort \$LocalPort -Program \$ProgramPath | Out-Null
+  \$rules = Get-NetFirewallRule -DisplayName \$DisplayName -ErrorAction SilentlyContinue |
+    Where-Object { (\$_ | Get-NetFirewallApplicationFilter).Program -eq \$program }
+  if (\$Enabled) {
+    if (\$rules) {
+      \$rules | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -RemoteAddress \$remoteAddresses | Out-Null
+      \$rules | Enable-NetFirewallRule | Out-Null
+    } else {
+      New-NetFirewallRule -DisplayName \$DisplayName -Direction Inbound -Action Allow -Profile Any -Protocol \$Protocol -LocalPort \$LocalPort -Program \$program -RemoteAddress \$remoteAddresses | Out-Null
+    }
+  } elseif (\$rules) {
+    \$rules | Disable-NetFirewallRule | Out-Null
   }
 }
 
-\$tcpRule = '${_psString(ChatConstants.chatRuleNameTcp)}'
-\$udpRule = '${_psString(ChatConstants.chatRuleNameUdp)}'
 \$program = '${_psString(executablePath)}'
-\$remoteAddresses = '${_psString(remoteAddresses)}'
+\$remoteAddresses = '${_psString(remoteAddresses)}'.Split(',')
 \$enabled = $enabledText
-
-Ensure-FirewallRule -DisplayName \$tcpRule -ProgramPath \$program -Protocol 'TCP' -LocalPort ${ChatConstants.transportPort}
-Ensure-FirewallRule -DisplayName \$udpRule -ProgramPath \$program -Protocol 'UDP' -LocalPort ${ChatConstants.presencePort}
-
-if (\$enabled) {
-  Get-NetFirewallRule -DisplayName \$tcpRule | Enable-NetFirewallRule | Out-Null
-  Get-NetFirewallRule -DisplayName \$udpRule | Enable-NetFirewallRule | Out-Null
-  Get-NetFirewallRule -DisplayName \$tcpRule | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -RemoteAddress \$remoteAddresses | Out-Null
-  Get-NetFirewallRule -DisplayName \$udpRule | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -RemoteAddress \$remoteAddresses | Out-Null
-} else {
-  Get-NetFirewallRule -DisplayName \$tcpRule | Disable-NetFirewallRule | Out-Null
-  Get-NetFirewallRule -DisplayName \$udpRule | Disable-NetFirewallRule | Out-Null
-}
+\$transportPort = ${transportPort ?? 0}
+Sync-FirewallRule -DisplayName '${ChatConstants.chatRuleNameTcp}' -Protocol 'TCP' -LocalPort ${ChatConstants.transportPort} -Enabled (\$enabled -and \$transportPort -eq ${ChatConstants.transportPort})
+Sync-FirewallRule -DisplayName 'VNTC Chat TCP ${ChatConstants.legacyTransportPort}' -Protocol 'TCP' -LocalPort ${ChatConstants.legacyTransportPort} -Enabled (\$enabled -and \$transportPort -eq ${ChatConstants.legacyTransportPort})
+Sync-FirewallRule -DisplayName '${ChatConstants.chatRuleNameUdp}' -Protocol 'UDP' -LocalPort ${ChatConstants.presencePort} -Enabled \$enabled
 ''';
 
     final result = await _runPowerShell(script);
-    return result.exitCode == 0;
+    if (result.exitCode != 0) {
+      throw StateError('聊天室防火墙规则同步失败: ${result.stderr}');
+    }
+    return true;
   }
 
   Future<bool> hasAdminPrivileges() async {
@@ -72,10 +75,9 @@ if (\$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
   Future<ProcessResult> _runPowerShell(String script) {
     final systemRoot = Platform.environment['SystemRoot'];
-    final executable =
-        systemRoot == null || systemRoot.trim().isEmpty
-            ? 'powershell.exe'
-            : '$systemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+    final executable = systemRoot == null || systemRoot.trim().isEmpty
+        ? 'powershell.exe'
+        : '$systemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
     return Process.run(
       executable,
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],

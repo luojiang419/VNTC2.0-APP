@@ -807,7 +807,8 @@ class ChatManager extends ChangeNotifier {
   }
 
   Future<void> _ensureTransportStarted() async {
-    if (!supported ||
+    if (!_started ||
+        !supported ||
         _stopping ||
         _transportService.isRunning ||
         _transportStartInProgress) {
@@ -817,6 +818,9 @@ class ChatManager extends ChangeNotifier {
     try {
       final permissionGranted = await _androidPermissionService
           .ensureLocalNetworkPermission();
+      if (!_started || _stopping) {
+        return;
+      }
       if (!permissionGranted) {
         _transportStartError = chatAndroidLocalNetworkPermissionIssue();
         return;
@@ -825,6 +829,10 @@ class ChatManager extends ChangeNotifier {
         onPacket: _handleTransportPacket,
         onAttachmentStream: _openIncomingAttachmentStream,
       );
+      if (!_started || _stopping) {
+        await _transportService.stop();
+        return;
+      }
       _transportStartError = null;
       await ChatLog.write('聊天室消息监听已就绪');
     } catch (error) {
@@ -1067,6 +1075,7 @@ class ChatManager extends ChangeNotifier {
                 )
                 .toList(growable: false),
             onSnapshot: _handlePresenceSnapshot,
+            transportPort: _transportService.listeningPort,
           );
           _presenceStartError = null;
         }
@@ -2404,15 +2413,17 @@ class ChatManager extends ChangeNotifier {
         .where((value) => value.trim().isNotEmpty)
         .toSet()
         .toList(growable: false);
-    final nextKey = '${_localNodes.isNotEmpty}|${cidrs.join(",")}';
+    final transportPort = _transportService.listeningPort;
+    final nextKey = '${_localNodes.isNotEmpty}|$transportPort|${cidrs.join(",")}';
     if (nextKey == _lastFirewallStateKey) {
       return;
     }
-    _lastFirewallStateKey = nextKey;
     await _firewallService.syncRules(
       enabled: _localNodes.isNotEmpty,
       remoteCidrs: cidrs,
+      transportPort: transportPort,
     );
+    _lastFirewallStateKey = nextKey;
   }
 
   ChatMessageContentType _contentTypeFromMimeType(

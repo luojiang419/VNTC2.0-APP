@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -32,9 +33,9 @@ void main() {
     );
   });
 
-  test('在线状态UDP报文远端地址与声明身份不一致时会被丢弃', () async {
+  test('在线状态 UDP 接收有效报文并拒绝地址不一致的声明', () async {
     final service = ChatPresenceService(listenPort: 0);
-    final snapshots = <Map<String, ChatPresenceAnnouncement>>[];
+    final received = Completer<Map<String, ChatPresenceAnnouncement>>();
     RawDatagramSocket? sender;
 
     try {
@@ -49,7 +50,12 @@ void main() {
             rooms: <ChatRoomDescriptor>[],
           ),
         ],
-        onSnapshot: snapshots.add,
+        onSnapshot: (snapshot) {
+          if (snapshot.isNotEmpty && !received.isCompleted) {
+            received.complete(snapshot);
+          }
+        },
+        transportPort: null,
       );
       final port = service.listeningPort;
       expect(port, isNotNull);
@@ -62,6 +68,7 @@ void main() {
         virtualIp: '10.0.0.9',
         rooms: const <ChatRoomDescriptor>[],
         sentAtEpochMs: DateTime.now().millisecondsSinceEpoch,
+        transportPort: ChatConstants.legacyTransportPort,
       ).toJson();
       sender.send(
         utf8.encode(jsonEncode(packet)),
@@ -71,7 +78,21 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 200));
 
-      expect(snapshots.any((snapshot) => snapshot.isNotEmpty), isFalse);
+      expect(received.isCompleted, isFalse);
+
+      packet['virtualIp'] = InternetAddress.loopbackIPv4.address;
+      sender.send(
+        utf8.encode(jsonEncode(packet)),
+        InternetAddress.loopbackIPv4,
+        port,
+      );
+      final snapshot =
+          await received.future.timeout(const Duration(seconds: 3));
+      expect(snapshot.values.single.virtualIp, '127.0.0.1');
+      expect(
+        snapshot.values.single.transportPort,
+        ChatConstants.legacyTransportPort,
+      );
     } finally {
       sender?.close();
       await service.stop();
