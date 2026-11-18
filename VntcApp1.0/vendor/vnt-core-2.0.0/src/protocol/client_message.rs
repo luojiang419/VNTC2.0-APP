@@ -5,7 +5,7 @@ mod proto {
 use anyhow::bail;
 use bytes::BytesMut;
 use prost::Message;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 use crate::protocol::ProtoToBytesMut;
 pub use proto::*;
@@ -78,6 +78,7 @@ pub fn decode_nat_info(msg: proto::NatInfo) -> anyhow::Result<rust_p2p_core::nat
 #[derive(Clone, Debug)]
 pub struct PunchInfo {
     pub nat_info: rust_p2p_core::nat::NatInfo,
+    pub(crate) predicted_udp_endpoint: Option<SocketAddrV4>,
 }
 
 impl PunchInfo {
@@ -87,12 +88,31 @@ impl PunchInfo {
             bail!("Punched info decode failed.");
         };
         let nat_info = decode_nat_info(nat_info)?;
-        Ok(Self { nat_info })
+        let predicted_udp_endpoint = msg.predicted_udp_endpoint.and_then(|endpoint| {
+            let ip = Ipv4Addr::from(endpoint.ipv4);
+            let port = u16::try_from(endpoint.port).ok()?;
+            (port >= 1024 && nat_info.public_ips.contains(&ip) && valid_punch_ip(&ip))
+                .then(|| SocketAddrV4::new(ip, port))
+        });
+        Ok(Self {
+            nat_info,
+            predicted_udp_endpoint,
+        })
     }
     pub fn encode(&self) -> BytesMut {
         let message = proto::PunchInfo {
             nat_info: Some(encode_nat_info(&self.nat_info)),
+            predicted_udp_endpoint: self.predicted_udp_endpoint.map(|endpoint| {
+                proto::PunchEndpoint {
+                    ipv4: (*endpoint.ip()).into(),
+                    port: endpoint.port().into(),
+                }
+            }),
         };
         message.encode_bytes_mut()
     }
+}
+
+pub(crate) fn valid_punch_ip(ip: &Ipv4Addr) -> bool {
+    !ip.is_multicast() && rust_p2p_core::extend::addr::is_ipv4_global(ip)
 }

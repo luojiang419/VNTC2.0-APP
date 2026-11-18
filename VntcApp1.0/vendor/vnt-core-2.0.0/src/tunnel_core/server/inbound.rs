@@ -74,6 +74,7 @@ impl ServerTurnInboundHandler {
     fn get_punch_info(&self) -> Option<PunchInfo> {
         self.nat_info.get().map(|info| PunchInfo {
             nat_info: self.filter_ip(info),
+            predicted_udp_endpoint: None,
         })
     }
     fn update_peer_nat_info(&self, ip: Ipv4Addr, nat_info: NatInfo) {
@@ -304,13 +305,16 @@ impl ServerTurnInboundHandler {
             MsgType::PunchStart1 => {
                 // 对方发起打洞
                 let peer_punch_info = PunchInfo::from_slice(net_packet.payload())?;
-                let Some(self_punch_info) = self.get_punch_info() else {
+                let Some(mut self_punch_info) = self.get_punch_info() else {
                     return Ok(());
                 };
                 log::info!(
                     "对方主动发起打洞 对方nat信息={peer_punch_info:?}，自己nat信息={self_punch_info:?} {src}->{dest}"
                 );
                 self.update_peer_nat_info(src, peer_punch_info.nat_info.clone());
+                if peer_punch_info.predicted_udp_endpoint.is_some() {
+                    self.nat_info.prepare_punch(src, &mut self_punch_info).await;
+                }
                 let rs = self.puncher.punch(src, peer_punch_info)?;
                 if rs {
                     let bytes_mut = self_punch_info.encode();
