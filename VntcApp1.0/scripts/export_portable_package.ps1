@@ -154,6 +154,11 @@ if ($LASTEXITCODE -ne 0) {
 Require-Path -Path $outputDir -Label 'Output directory'
 Require-Path -Path (Join-Path $outputDir 'vnt_app.exe') -Label 'Main executable'
 Require-Path -Path (Join-Path $outputDir 'rust_lib_vnt_app.dll') -Label 'Rust runtime dll'
+$cargoRuntimeDll = Join-Path $projectDir 'rust\target\release\rust_lib_vnt_app.dll'
+Require-Path -Path $cargoRuntimeDll -Label 'Cargo release runtime DLL'
+if ((Get-FileSha256 $cargoRuntimeDll) -ne (Get-FileSha256 (Join-Path $outputDir 'rust_lib_vnt_app.dll'))) {
+    throw 'Windows build output contains a stale Rust runtime DLL.'
+}
 Require-Path -Path (Join-Path $outputDir 'flutter_windows.dll') -Label 'Flutter runtime dll'
 Require-Path -Path (Join-Path $outputDir 'sqlite3.dll') -Label 'SQLite runtime dll'
 Require-Path -Path (Join-Path $outputDir 'wintun.dll') -Label 'Bundled wintun dll'
