@@ -19,6 +19,8 @@ class VPNManager {
     
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
+    private var connectionCompletion: ((Error?) -> Void)?
+    private var disconnectionCompletion: (() -> Void)?
     
     private init() {
         setupStatusObserver()
@@ -41,9 +43,25 @@ class VPNManager {
         ) { [weak self] notification in
             guard let self = self else { return }
             
-            if let connection = notification.object as? NEVPNConnection {
+            if let connection = notification.object as? NEVPNConnection,
+               connection === self.manager?.connection {
                 self.status = connection.status
                 self.isConnected = (connection.status == .connected)
+                if let completion = self.connectionCompletion {
+                    if connection.status == .connected {
+                        self.connectionCompletion = nil
+                        completion(nil)
+                    } else if connection.status == .disconnected || connection.status == .invalid {
+                        self.connectionCompletion = nil
+                        completion(NSError(domain: "VPNManager", code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: "VPN 扩展启动失败，请检查扩展日志"]))
+                    }
+                }
+                if connection.status == .disconnected || connection.status == .invalid {
+                    let completion = self.disconnectionCompletion
+                    self.disconnectionCompletion = nil
+                    completion?()
+                }
                 
                 let statusText = self.statusString(connection.status)
                 print("[VPN] Status changed: \(statusText)")
@@ -76,74 +94,57 @@ class VPNManager {
     
     // MARK: - VPN Control
     
-    func connect(serverAddress: String, token: String, deviceName: String? = nil, completion: @escaping (Error?) -> Void) {
-        print("[VPN] Connecting to \(serverAddress)...")
-        
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
-            guard let self = self else { return }
-            
-            if let error = error {
-                print("[VPN] Failed to load preferences: \(error)")
-                completion(error)
-                return
-            }
-            
+    func connect(configuration: String, configName: String, configKey: String,
+                 completion: @escaping (Error?) -> Void) {
+        NETunnelProviderManager.loadAllFromPreferences { managers, error in
+            if let error = error { completion(error); return }
             let manager = managers?.first ?? NETunnelProviderManager()
             self.manager = manager
-            
-            // 配置VPN
-            let protocolConfig = NETunnelProviderProtocol()
-            protocolConfig.providerBundleIdentifier = "top.wherewego.vntApp.tunnel" // Extension Bundle ID
-            protocolConfig.serverAddress = serverAddress
-            
-            // 传递配置选项
-            protocolConfig.providerConfiguration = [
-                "serverAddress": serverAddress as NSObject,
-                "token": token as NSObject,
-                "deviceName": (deviceName ?? UIDevice.current.name) as NSObject,
-                "virtualIP": "10.26.0.2" as NSObject,
-                "virtualNetmask": "255.255.255.0" as NSObject,
-                "mtu": 1400 as NSObject
-            ]
-            
-            manager.protocolConfiguration = protocolConfig
-            manager.localizedDescription = "VNT"
+            let settings = NETunnelProviderProtocol()
+            settings.providerBundleIdentifier = "top.wherewego.vntApp.tunnel"
+            settings.serverAddress = configName
+            settings.providerConfiguration = ["configuration": configuration, "configKey": configKey]
+            manager.protocolConfiguration = settings
+            manager.localizedDescription = configName
             manager.isEnabled = true
-            
-            // 保存配置
             manager.saveToPreferences { error in
-                if let error = error {
-                    print("[VPN] Failed to save preferences: \(error)")
-                    completion(error)
-                    return
-                }
-                
-                // 重新加载以获取最新配置
+                if let error = error { completion(error); return }
                 manager.loadFromPreferences { error in
-                    if let error = error {
-                        print("[VPN] Failed to reload preferences: \(error)")
-                        completion(error)
-                        return
-                    }
-                    
-                    // 启动VPN
+                    if let error = error { completion(error); return }
+                    self.connectionCompletion = completion
                     do {
                         try manager.connection.startVPNTunnel()
-                        print("[VPN] VPN tunnel started")
-                        
-                        // 更新Widget状态
-                        self.updateWidgetStatus(connected: true, status: "连接中...")
-                        
-                        completion(nil)
                     } catch {
-                        print("[VPN] Failed to start VPN tunnel: \(error)")
+                        self.connectionCompletion = nil
                         completion(error)
                     }
                 }
             }
         }
     }
-    
+
+    func connect(serverAddress: String, token: String, deviceName: String? = nil,
+                 completion: @escaping (Error?) -> Void) {
+        let configuration: [String: Any] = [
+            "tap": false, "token": token, "name": deviceName ?? UIDevice.current.name,
+            "device_id": UIDevice.current.identifierForVendor!.uuidString,
+            "server_address_str": serverAddress, "name_servers": [], "stun_server": [],
+            "in_ips": [], "out_ips": [], "password": NSNull(), "mtu": 1400, "ip": NSNull(),
+            "no_proxy": false, "server_encrypt": false, "cipher_model": "xor", "finger": false,
+            "punch_model": "all", "ports": NSNull(), "first_latency": false,
+            "device_name": NSNull(), "use_channel_type": "all", "packet_loss_rate": NSNull(),
+            "packet_delay": 0, "port_mapping_list": [], "compressor": "none",
+            "allow_wire_guard": false, "local_dev": NSNull(), "disable_relay": false
+        ]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: configuration)
+            connect(configuration: String(decoding: data, as: UTF8.self),
+                    configName: "VNT", configKey: "legacy", completion: completion)
+        } catch {
+            completion(error)
+        }
+    }
+
     // MARK: - 连接默认配置
     
     func connectDefaultConfig(completion: @escaping (Error?) -> Void) {
@@ -200,14 +201,42 @@ class VPNManager {
             return
         }
         
+        if manager.connection.status == .disconnected || manager.connection.status == .invalid {
+            completion()
+            return
+        }
+        disconnectionCompletion = completion
         manager.connection.stopVPNTunnel()
         
         // 更新Widget状态
         updateWidgetStatus(connected: false, status: "未连接")
         
-        completion()
     }
     
+    func getNetworkStatus(completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        guard let manager = manager,
+              manager.connection.status == .connected || manager.connection.status == .reasserting,
+              let session = manager.connection as? NETunnelProviderSession else {
+            completion(.success(["serviceState": "running", "connectionState": "disconnected"]))
+            return
+        }
+        do {
+            let message = try JSONSerialization.data(withJSONObject: ["command": "status"])
+            try session.sendProviderMessage(message) { response in
+                do {
+                    guard let response = response else {
+                        throw NSError(domain: "VPNManager", code: -2,
+                            userInfo: [NSLocalizedDescriptionKey: "VPN 扩展没有返回组网状态"])
+                    }
+                    var snapshot = try JSONSerialization.jsonObject(with: response) as! [String: Any]
+                    snapshot["configKey"] = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+                        .providerConfiguration?["configKey"]
+                    completion(.success(snapshot))
+                } catch { completion(.failure(error)) }
+            }
+        } catch { completion(.failure(error)) }
+    }
+
     func getStatus(completion: @escaping (Result<[String: Any], Error>) -> Void) {
         guard let manager = manager,
               let session = manager.connection as? NETunnelProviderSession else {

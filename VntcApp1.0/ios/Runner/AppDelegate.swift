@@ -43,6 +43,33 @@ import WidgetKit
     
     channel.setMethodCallHandler { [weak self] (call: FlutterMethodCall, result: @escaping FlutterResult) in
       switch call.method {
+      case "startNetwork":
+        let args = call.arguments as! [String: Any]
+        VPNManager.shared.connect(
+          configuration: args["configuration"] as! String,
+          configName: args["configName"] as! String,
+          configKey: args["configKey"] as! String
+        ) { error in
+          if let error = error {
+            result(FlutterError(code: "VPN_ERROR", message: error.localizedDescription, details: nil))
+          } else {
+            VPNManager.shared.getNetworkStatus { status in
+              switch status {
+              case .success(let snapshot): result(snapshot)
+              case .failure(let error):
+                result(FlutterError(code: "VPN_ERROR", message: error.localizedDescription, details: nil))
+              }
+            }
+          }
+        }
+      case "getNetworkStatus":
+        VPNManager.shared.getNetworkStatus { status in
+          switch status {
+          case .success(let snapshot): result(snapshot)
+          case .failure(let error):
+            result(FlutterError(code: "VPN_ERROR", message: error.localizedDescription, details: nil))
+          }
+        }
       case "startVPN":
         self?.startVPN(call: call, result: result)
       case "stopVPN":

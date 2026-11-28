@@ -16,7 +16,6 @@ import 'package:path_provider/path_provider.dart';
 import 'package:vnt_app/file_saver.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:vnt_app/system_tray_manager.dart';
-import 'package:vnt_app/ios_vpn_service.dart';
 import 'package:vnt_app/vnt/virtual_network_adapter_manager.dart';
 
 /// 配置列表页面
@@ -706,12 +705,6 @@ class _ConfigListPageState extends State<ConfigListPage> {
 
   // 连接VNT
   Future<void> _connectVnt(NetworkConfig config) async {
-    // iOS使用VPN连接
-    if (Platform.isIOS) {
-      await _connectViaIOSVPN(config);
-      return;
-    }
-
     if (vntManager.systemServiceModeActive) {
       try {
         await vntManager.connectWithSystemService(config);
@@ -730,7 +723,7 @@ class _ConfigListPageState extends State<ConfigListPage> {
       return;
     }
 
-    // 其他平台使用Rust直接连接
+    // 通过平台连接工厂启动组网
     // 检查是否已有连接
     if (vntManager.hasConnection()) {
       if (!vntManager.supportMultiple()) {
@@ -974,50 +967,6 @@ class _ConfigListPageState extends State<ConfigListPage> {
     }
 
     showTopToast(context, errorMsg, isSuccess: false);
-  }
-
-  /// iOS VPN连接
-  Future<void> _connectViaIOSVPN(NetworkConfig config) async {
-    try {
-      debugPrint('[iOS VPN] Starting VPN connection for: ${config.configName}');
-
-      // 保存配置到App Group
-      await IOSVPNService.saveConfig(
-        serverAddress: config.serverAddress,
-        token: config.token,
-      );
-
-      // 启动VPN
-      final success = await IOSVPNService.startVPN(
-        serverAddress: config.serverAddress,
-        token: config.token,
-        deviceName: config.deviceName,
-      );
-
-      if (success) {
-        // iOS VPN连接成功
-        if (mounted) {
-          showTopToast(context, '[${config.configName}] VPN连接成功',
-              isSuccess: true);
-          // 调用回调，连接成功后返回主界面默认落点
-          widget.onConfigSelected?.call(config);
-        }
-
-        debugPrint('[iOS VPN] Connection successful');
-      } else {
-        if (mounted) {
-          showTopToast(context, '[${config.configName}] VPN连接失败，请确认已添加VPN权限',
-              isSuccess: false);
-        }
-        debugPrint('[iOS VPN] Connection failed');
-      }
-    } catch (e) {
-      debugPrint('[iOS VPN] Connection error: $e');
-      if (mounted) {
-        showTopToast(context, '[${config.configName}] VPN连接异常: $e',
-            isSuccess: false);
-      }
-    }
   }
 
   // 导出单个配置

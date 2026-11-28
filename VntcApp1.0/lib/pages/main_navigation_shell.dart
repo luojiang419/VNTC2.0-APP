@@ -32,7 +32,6 @@ import 'package:vnt_app/src/rust/api/vnt_api.dart';
 import 'package:vnt_app/widgets/custom_title_bar.dart';
 import 'package:vnt_app/widgets/dashboard_config_panel.dart';
 import 'package:vnt_app/system_tray_manager.dart';
-import 'package:vnt_app/ios_vpn_service.dart';
 
 /// 主导航框架 - 响应式布局，支持侧边栏和底部导航
 class MainNavigationShell extends StatefulWidget {
@@ -534,8 +533,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
       return DashboardConfigActionResult.failure(message);
     }
 
-    final activeConfig =
-        Platform.isIOS ? _selectedConfig : vntManager.getOne()?.networkConfig;
+    final activeConfig = vntManager.getOne()?.networkConfig;
     if (!vntManager.supportMultiple() &&
         activeConfig != null &&
         activeConfig.itemKey != config.itemKey) {
@@ -544,14 +542,6 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
         showTopToast(context, message, isSuccess: false);
       }
       return DashboardConfigActionResult.failure(message);
-    }
-
-    // iOS使用VPN连接
-    if (Platform.isIOS) {
-      return _connectViaIOSVPN(
-        config,
-        showImmediateResult: showImmediateResult,
-      );
     }
 
     if (vntManager.systemServiceModeActive) {
@@ -571,7 +561,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
       }
     }
 
-    // 其他平台使用Rust直接连接
+    // 通过平台连接工厂启动组网
     // 显示连接中对话框
     BuildContext? dialogContext;
     bool dialogOpen = false;
@@ -793,76 +783,11 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
   }
 
-  /// iOS VPN连接
-  Future<DashboardConfigActionResult> _connectViaIOSVPN(
-    NetworkConfig config, {
-    bool showImmediateResult = true,
-  }) async {
-    try {
-      debugPrint('[iOS VPN] Starting VPN connection for: ${config.configName}');
-
-      // 保存配置到App Group
-      await IOSVPNService.saveConfig(
-        serverAddress: config.serverAddress,
-        token: config.token,
-      );
-
-      // 启动VPN
-      final success = await IOSVPNService.startVPN(
-        serverAddress: config.serverAddress,
-        token: config.token,
-        deviceName: config.deviceName,
-      );
-
-      if (success) {
-        // iOS VPN连接成功，更新UI状态
-        if (mounted) {
-          setState(() {
-            _selectedConfig = config;
-          });
-        }
-
-        if (mounted && showImmediateResult) {
-          showTopToast(context, '[${config.configName}] VPN连接成功',
-              isSuccess: true);
-        }
-
-        debugPrint('[iOS VPN] Connection successful');
-        return DashboardConfigActionResult.success(
-          '[${config.configName}] VPN 连接成功',
-        );
-      } else {
-        final message = '[${config.configName}] VPN连接失败，请确认已添加VPN权限';
-        if (mounted && showImmediateResult) {
-          showTopToast(context, message, isSuccess: false);
-        }
-        debugPrint('[iOS VPN] Connection failed');
-        return DashboardConfigActionResult.failure(message);
-      }
-    } catch (e) {
-      debugPrint('[iOS VPN] Connection error: $e');
-      final message = '[${config.configName}] VPN连接异常: $e';
-      if (mounted && showImmediateResult) {
-        showTopToast(context, message, isSuccess: false);
-      }
-      return DashboardConfigActionResult.failure(message);
-    }
-  }
-
   Future<DashboardConfigActionResult> _disconnectDashboardConfig(
     NetworkConfig config,
   ) async {
     try {
-      if (Platform.isIOS) {
-        final stopped = await IOSVPNService.stopVPN();
-        if (!stopped) {
-          return DashboardConfigActionResult.failure(
-            '[${config.configName}] VPN 断开失败',
-          );
-        }
-      } else {
-        await vntManager.remove(config.itemKey);
-      }
+      await vntManager.remove(config.itemKey);
       if (mounted && _selectedConfig?.itemKey == config.itemKey) {
         setState(() => _selectedConfig = null);
       }
@@ -896,8 +821,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
 
     if (!vntManager.supportMultiple()) {
-      final activeConfig =
-          Platform.isIOS ? _selectedConfig : vntManager.getOne()?.networkConfig;
+      final activeConfig = vntManager.getOne()?.networkConfig;
       if (activeConfig != null) {
         return DashboardBatchConnectResult(
           requestedCount: configs.length,
@@ -1542,17 +1466,13 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
             showImmediateResult: false,
           ),
           onDisconnectConfig: _disconnectDashboardConfig,
-          isConfigConnected: (config) => Platform.isIOS
-              ? _selectedConfig?.itemKey == config.itemKey
-              : vntManager.hasConnectionItem(config.itemKey),
+          isConfigConnected: (config) =>
+              vntManager.hasConnectionItem(config.itemKey),
           onConnectAll: _connectAllDashboardConfigs,
           onConfigsChanged: _notifyConfigDataChanged,
           onNavigateToSettings: () =>
               setState(() => _selectedIndex = _settingsIndex),
           onDisconnect: () async {
-            if (Platform.isIOS) {
-              await IOSVPNService.stopVPN();
-            }
             // 获取所有连接的key
             final keys = vntManager.map.keys.toList();
 

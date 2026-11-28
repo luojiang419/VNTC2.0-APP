@@ -55,10 +55,7 @@
 	<false/>
 	<key>UIStatusBarStyle</key>
 	<string>UIStatusBarStyleDefault</string>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>network-authentication</string>
-		<string>network-extension</string>
-	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在组网内连接设备、收发聊天消息和传输文件。</string>
 </dict>
 </plist>

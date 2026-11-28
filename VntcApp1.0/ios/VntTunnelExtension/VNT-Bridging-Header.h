@@ -83,6 +83,9 @@ int32_t vnt_ios_init_log(const char* log_dir);
 /// @param mtu MTU值
 /// @return 0表示成功，负数表示错误码
 int32_t vnt_ios_start_tunnel(int32_t fd, const char* server_addr, const char* token, const char* device_name, int32_t mtu);
+int32_t vnt_ios_start_tunnel_json(int32_t fd, const char* configuration);
+char* vnt_ios_copy_snapshot(void);
+void vnt_ios_free_string(char* value);
 
 /// 停止VNT隧道
 void vnt_ios_stop_tunnel(void);

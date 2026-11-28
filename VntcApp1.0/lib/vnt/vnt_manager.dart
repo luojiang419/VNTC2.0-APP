@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'vnt_connection.dart';
 import 'vnt_service_connection.dart';
+import 'ios_vnt_connection.dart';
 export 'vnt_connection.dart';
 import 'dart:collection';
 import 'dart:io';
@@ -324,7 +325,7 @@ class VntBox extends VntConnection {
       vntApi.ipDownStreamTotal(ip: ip);
 }
 
-typedef VntBoxFactory = Future<VntBox> Function(
+typedef VntBoxFactory = Future<VntConnection> Function(
   NetworkConfig config,
   SendPort uiCall, {
   VoidCallback? onConnectionChanged,
@@ -368,16 +369,27 @@ class VntConnectionGate {
   }
 }
 
+Future<VntConnection> _createPlatformConnection(
+  NetworkConfig config,
+  SendPort uiCall, {
+  VoidCallback? onConnectionChanged,
+}) =>
+    Platform.isIOS
+        ? IosVntConnection.create(config, uiCall,
+            onConnectionChanged: onConnectionChanged)
+        : VntBox.create(config, uiCall,
+            onConnectionChanged: onConnectionChanged);
+
 class VntManager {
   VntManager({VntBoxFactory? boxFactory, VntServiceClient? serviceClient})
-      : _boxFactory = boxFactory ?? VntBox.create,
+      : _boxFactory = boxFactory ?? _createPlatformConnection,
         _serviceClient = serviceClient ?? VntServiceClient();
 
   HashMap<String, VntConnection> map = HashMap();
   bool connecting = false;
   final VntBoxFactory _boxFactory;
-  final Map<String, Future<VntBox>> _pendingCreates =
-      <String, Future<VntBox>>{};
+  final Map<String, Future<VntConnection>> _pendingCreates =
+      <String, Future<VntConnection>>{};
   final VntConnectionGate _connectionGate = VntConnectionGate();
   // 记录主动断开连接的配置key，避免显示"服务已停止"提示
   final Set<String> _manualDisconnecting = {};
@@ -510,16 +522,16 @@ class VntManager {
     }
   }
 
-  Future<VntBox> create(NetworkConfig config, SendPort uiCall) {
+  Future<VntConnection> create(NetworkConfig config, SendPort uiCall) {
     if (_systemServiceModeActive) {
-      return Future<VntBox>.error(
+      return Future<VntConnection>.error(
         StateError('系统服务模式不允许创建第二套本地 VNT 连接'),
       );
     }
     var key = config.itemKey;
     final existing = get(key);
     if (existing != null) {
-      return Future.value(existing as VntBox);
+      return Future.value(existing);
     }
     final pending = _pendingCreates[key];
     if (pending != null) {
@@ -532,7 +544,7 @@ class VntManager {
           .where((entry) => entry.key != key && !entry.value.isClosed())
           .firstOrNull;
       if (activeEntry != null) {
-        return Future<VntBox>.error(
+        return Future<VntConnection>.error(
           StateError(
             '移动端仅支持一个 VPN 通道，请先断开“${activeEntry.value.networkConfig.configName}”',
           ),
@@ -542,14 +554,14 @@ class VntManager {
           .where((pendingKey) => pendingKey != key)
           .firstOrNull;
       if (pendingKey != null) {
-        return Future<VntBox>.error(
+        return Future<VntConnection>.error(
           StateError('移动端已有其他 VPN 配置正在连接，请稍后重试'),
         );
       }
     }
 
     _connectionGate.begin(key);
-    final completer = Completer<VntBox>();
+    final completer = Completer<VntConnection>();
     _pendingCreates[key] = completer.future;
     _refreshConnectingState();
 
@@ -562,7 +574,7 @@ class VntManager {
     return completer.future;
   }
 
-  Future<VntBox> _createAndTrack(
+  Future<VntConnection> _createAndTrack(
     String key,
     NetworkConfig config,
     SendPort uiCall,
@@ -570,7 +582,7 @@ class VntManager {
     try {
       final existing = get(key);
       if (existing != null) {
-        return existing as VntBox;
+        return existing;
       }
 
       final vntBox = await _createBox(config, uiCall);
@@ -582,7 +594,7 @@ class VntManager {
       final active = get(key);
       if (active != null) {
         await vntBox.close();
-        return active as VntBox;
+        return active;
       }
 
       map[key] = vntBox;
@@ -597,7 +609,8 @@ class VntManager {
     }
   }
 
-  Future<VntBox> _createBox(NetworkConfig config, SendPort uiCall) async {
+  Future<VntConnection> _createBox(
+      NetworkConfig config, SendPort uiCall) async {
     // macOS 权限检查：如果没有权限，请求重新启动
     if (Platform.isMacOS) {
       final needsRestart =
