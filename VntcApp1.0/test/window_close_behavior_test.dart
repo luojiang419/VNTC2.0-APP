@@ -26,7 +26,7 @@ void main() {
 
       expect(WindowCloseBehavior.ask.label, '每次询问');
       expect(WindowCloseBehavior.minimizeToTray.label, '最小化到托盘');
-      expect(WindowCloseBehavior.exitApp.label, '关闭程序');
+      expect(WindowCloseBehavior.exitApp.label, '退出软件');
     });
   });
 }

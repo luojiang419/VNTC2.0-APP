@@ -64,9 +64,23 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    DataPersistence.windowCloseBehaviorChanges
+        .addListener(_onCloseBehaviorChanged);
     _loadData();
     // 注册刷新回调，让配置页面可以通知设置页面刷新
     widget.onRefreshCallback?.call(_loadData);
+  }
+
+  void _onCloseBehaviorChanged() {
+    final behavior = DataPersistence.windowCloseBehaviorChanges.value;
+    if (behavior != null && mounted) setState(() => _closeBehavior = behavior);
+  }
+
+  @override
+  void dispose() {
+    DataPersistence.windowCloseBehaviorChanges
+        .removeListener(_onCloseBehaviorChanged);
+    super.dispose();
   }
 
   Future<void> _loadData() async {
@@ -834,7 +848,7 @@ class _SettingsPageState extends State<SettingsPage> {
             _buildDivider(isDark),
           ],
           if (widget.isProfessionalMode) _buildDefaultConfigSelector(isDark),
-          if (Platform.isWindows || Platform.isLinux) ...[
+          if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) ...[
             if (widget.isProfessionalMode || !AppVersion.updateEnabled)
               _buildDivider(isDark),
             _buildCloseBehaviorSelector(isDark),
@@ -1098,7 +1112,7 @@ class _SettingsPageState extends State<SettingsPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '关闭按钮默认动作',
+                  '默认关闭行为',
                   style: TextStyle(
                     fontSize: context.fontMedium,
                     fontWeight: FontWeight.w500,
@@ -1151,7 +1165,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 if (mounted) {
                   showTopToast(
                     context,
-                    '关闭按钮默认动作已设置为${newValue.label}',
+                    '默认关闭行为已设置为${newValue.label}',
                     isSuccess: true,
                   );
                 }

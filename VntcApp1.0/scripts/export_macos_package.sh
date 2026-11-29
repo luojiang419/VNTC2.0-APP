@@ -279,6 +279,10 @@ if [ -n "$PACKAGE_BUILD_NUMBER" ]; then
 fi
 flutter "${build_args[@]}"
 
+# 同架构的特权后台进程随应用分发，仅安装时授权。
+cargo build --manifest-path "$PROJECT_DIR/rust/Cargo.toml" --release --locked \
+  --features macos-service-host --bin vnt_macos_service
+
 if [ ! -d "$MAIN_BUILD_APP" ]; then
   echo "main macOS app missing after build: $MAIN_BUILD_APP" >&2
   exit 1
@@ -287,6 +291,12 @@ fi
 rm -rf "$DIST_APP"
 mkdir -p "$DIST_DIR"
 ditto "$MAIN_BUILD_APP" "$DIST_APP"
+
+mkdir -p "$DIST_APP/Contents/Resources/service"
+cp "$PROJECT_DIR/rust/target/release/vnt_macos_service" "$DIST_APP/Contents/Resources/service/"
+cp "$PROJECT_DIR/scripts/install_macos_service.sh" "$PROJECT_DIR/scripts/uninstall_macos_service.sh" "$DIST_APP/Contents/Resources/service/"
+chmod 755 "$DIST_APP/Contents/Resources/service/"*
+sign_macos_bundle "$DIST_APP/Contents/Resources/service/vnt_macos_service"
 
 rm -rf "$REMOTE_ASSIST_RESOURCE_DIR"
 mkdir -p "$REMOTE_ASSIST_RESOURCE_DIR"

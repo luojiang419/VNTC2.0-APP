@@ -26,6 +26,8 @@ class DataPersistence {
     'is-close-app',
   };
   static final Lock _dataLock = Lock();
+  static final ValueNotifier<WindowCloseBehavior?> windowCloseBehaviorChanges =
+      ValueNotifier(null);
   static final VntServiceClient _vntServiceClient = VntServiceClient();
 
   ConfigManager? _configManager;
@@ -277,6 +279,7 @@ class DataPersistence {
 
   Future<void> saveWindowCloseBehavior(WindowCloseBehavior behavior) async {
     await saveCloseApp(behavior.persistedValue);
+    windowCloseBehaviorChanges.value = behavior;
   }
 
   Future<bool> loadAlwaysOnTop() async {

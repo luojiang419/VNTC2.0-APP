@@ -1,3 +1,4 @@
+import 'package:vnt_app/services/macos_vnt_service.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
@@ -162,15 +163,8 @@ Future<void> main(List<String> args) async {
     return;
   }
 
-  // macOS 启动时先检查权限，在Flutter初始化之前
-  // 避免显示窗口后再提示输入密码
   if (Platform.isMacOS) {
-    final needsRestart =
-        await MacOSPrivilegeManager.checkAndRequestPrivilegeOnStartup();
-    if (needsRestart) {
-      // app 正在以管理员权限重新启动，当前进程将退出
-      return;
-    }
+    await MacosVntService.instance.ensureInstalled();
   }
 
   // 权限检查通过后，再初始化Flutter
@@ -276,16 +270,15 @@ Future<void> main(List<String> args) async {
         // 设置窗口标题
         await windowManager.setTitle(AppVersion.windowTitle);
 
-        // macOS: 由于以root权限运行，隐藏最小化和最大化按钮,只保留关闭按钮
-        // 这是因为macOS安全限制导致这些按钮无法正常工作
-        await windowManager.setMinimizable(false);
-        await windowManager.setMaximizable(false);
+        await windowManager.setMinimizable(true);
+        await windowManager.setMaximizable(true);
 
         if (isSilentStart) {
           await windowManager.setSkipTaskbar(true);
           await windowManager.hide();
         } else {
-          await appWindow.show();
+          await windowManager.show();
+          await windowManager.focus();
         }
       });
     } else {
@@ -775,21 +768,6 @@ class _MainAppState extends State<MainApp> with WindowListener {
 
   @override
   void onWindowClose() async {
-    // macOS 显示特殊的确认对话框（说明由于安全限制无法最小化）
-    if (Platform.isMacOS) {
-      final shouldClose = await _showMacOSCloseConfirmationDialog();
-      if (shouldClose == true) {
-        // 退出应用：先断开连接再关闭
-        await _prepareForAppExit();
-        windowManager.setPreventClose(false);
-        await windowManager.destroy();
-        exit(0);
-      }
-      // 如果用户点击取消，什么都不做（窗口保持打开）
-      return;
-    }
-
-    // Windows 和 Linux 保持原有的确认逻辑
     var closeBehavior = await DataPersistence().loadWindowCloseBehavior();
     if (closeBehavior == WindowCloseBehavior.ask) {
       final selectedBehavior = await _showCloseConfirmationDialog(
@@ -818,13 +796,13 @@ class _MainAppState extends State<MainApp> with WindowListener {
           return;
         }
         debugPrint('隐藏到托盘');
-        appWindow.hide();
+        await SystemTrayManager().hideToTray();
         return;
       case WindowCloseBehavior.exitApp:
         debugPrint('退出应用');
         await _prepareForAppExit();
         windowManager.setPreventClose(false);
-        if (Platform.isLinux) {
+        if (Platform.isLinux || Platform.isMacOS) {
           await windowManager.destroy();
           exit(0);
         } else {
@@ -837,73 +815,12 @@ class _MainAppState extends State<MainApp> with WindowListener {
   String _closeActionDescription(WindowCloseBehavior closeBehavior) {
     switch (closeBehavior) {
       case WindowCloseBehavior.ask:
-        return '关闭时弹出确认，可选择最小化到托盘或退出程序。';
+        return '请选择退出软件或最小化到托盘，最小化后组网继续运行。';
       case WindowCloseBehavior.minimizeToTray:
         return '当前默认动作：最小化到托盘。可勾选“记住此操作”直接保存。';
       case WindowCloseBehavior.exitApp:
-        return '当前默认动作：关闭程序。可勾选“记住此操作”直接保存。';
+        return '当前默认动作：退出软件。可勾选“记住此操作”直接保存。';
     }
-  }
-
-  /// macOS 专用的关闭确认对话框
-  Future<bool?> _showMacOSCloseConfirmationDialog() async {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    final result = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext context) {
-        return AlertDialog(
-          backgroundColor: isDark
-              ? AppTheme.darkCardBackground
-              : AppTheme.lightCardBackground,
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Text(
-            '确认退出',
-            style: TextStyle(
-              color:
-                  isDark ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary,
-            ),
-          ),
-          content: Text(
-            '由于 macOS 安全限制，应用无法最小化。\n\n你确认要退出程序吗？',
-            style: TextStyle(
-              color: isDark
-                  ? AppTheme.darkTextSecondary
-                  : AppTheme.lightTextSecondary,
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: Text(
-                '取消',
-                style: TextStyle(
-                  fontSize: context.fontXSmall,
-                  color: isDark
-                      ? AppTheme.darkTextSecondary
-                      : AppTheme.lightTextSecondary,
-                ),
-              ),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.errorColor,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child:
-                  Text('退出应用', style: TextStyle(fontSize: context.fontXSmall)),
-            ),
-          ],
-        );
-      },
-    );
-
-    return result;
   }
 
   Future<WindowCloseBehavior?> _showCloseConfirmationDialog(
@@ -926,7 +843,7 @@ class _MainAppState extends State<MainApp> with WindowListener {
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(16)),
               title: Text(
-                '确认关闭',
+                '关闭行为',
                 style: TextStyle(
                   color: isDark
                       ? AppTheme.darkTextPrimary
@@ -975,7 +892,7 @@ class _MainAppState extends State<MainApp> with WindowListener {
                     WindowCloseBehavior.minimizeToTray,
                   ),
                   child: Text(
-                    '隐藏到托盘',
+                    '最小化到托盘',
                     style: TextStyle(
                       fontSize: context.fontXSmall,
                       color: isDark
@@ -995,7 +912,7 @@ class _MainAppState extends State<MainApp> with WindowListener {
                       borderRadius: BorderRadius.circular(8),
                     ),
                   ),
-                  child: Text('退出应用',
+                  child: Text('退出软件',
                       style: TextStyle(fontSize: context.fontXSmall)),
                 ),
               ],
@@ -1044,7 +961,7 @@ Future<bool> initSystemTray() async {
 
   try {
     final initialized = await systemTray.initSystemTray(
-      title: AppVersion.windowTitle,
+      title: Platform.isMacOS ? '' : AppVersion.windowTitle,
       toolTip: AppVersion.trayTooltip,
       iconPath: path,
     );
@@ -1076,7 +993,7 @@ Future<bool> initSystemTray() async {
       } else if (eventName == kSystemTrayEventRightClick) {
         Platform.isWindows
             ? systemTray.popUpContextMenu()
-            : windowManager.show();
+            : trayManager.showMainWindow();
       }
     });
     return true;
@@ -1141,7 +1058,7 @@ Future<void> copyLogConfig() async {
   final logConfigDirectory = Directory(await LogUtils.getLogDirectory());
   final logConfigFile = File('${logConfigDirectory.path}/log4rs.yaml');
   if (!logConfigFile.parent.existsSync()) {
-    await logConfigFile.parent.create();
+    await logConfigFile.parent.create(recursive: true);
   }
 
   if (await logConfigFile.exists()) {

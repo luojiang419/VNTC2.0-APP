@@ -20,6 +20,18 @@ class SystemTrayManager {
   // 使用外部传入的 SystemTray 实例
   SystemTray? _systemTray;
 
+  Future<void> hideToTray() async {
+    await windowManager.hide();
+    if (Platform.isMacOS) await windowManager.setSkipTaskbar(true);
+  }
+
+  Future<void> showMainWindow() async {
+    await windowManager.setSkipTaskbar(false);
+    if (await windowManager.isMinimized()) await windowManager.restore();
+    await windowManager.show();
+    await windowManager.focus();
+  }
+
   /// 初始化系统托盘实例
   void initialize(SystemTray systemTray) {
     _systemTray = systemTray;
@@ -118,17 +130,15 @@ class SystemTrayManager {
     menuItems.add(MenuItemLabel(
       label: '显示主界面',
       onClicked: (menuItem) async {
-        await windowManager.show();
-        await windowManager.setSkipTaskbar(false);
-        await windowManager.focus();
+        await showMainWindow();
       },
     ));
 
     // 隐藏窗口
     menuItems.add(MenuItemLabel(
-      label: '隐藏窗口',
-      onClicked: (menuItem) {
-        windowManager.hide();
+      label: Platform.isMacOS ? '隐藏到菜单栏' : '隐藏窗口',
+      onClicked: (menuItem) async {
+        await hideToTray();
       },
     ));
 
@@ -149,7 +159,7 @@ class SystemTrayManager {
       },
     ));
 
-    menu.buildFrom(menuItems);
+    await menu.buildFrom(menuItems);
     await systemTray.setContextMenu(menu);
   }
 
