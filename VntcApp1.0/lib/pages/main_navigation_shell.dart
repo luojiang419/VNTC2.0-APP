@@ -32,6 +32,7 @@ import 'package:vnt_app/src/rust/api/vnt_api.dart';
 import 'package:vnt_app/widgets/custom_title_bar.dart';
 import 'package:vnt_app/widgets/dashboard_config_panel.dart';
 import 'package:vnt_app/system_tray_manager.dart';
+import 'package:vnt_app/services/startup_connections.dart';
 
 /// 主导航框架 - 响应式布局，支持侧边栏和底部导航
 class MainNavigationShell extends StatefulWidget {
@@ -356,12 +357,14 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
 
     // 如果没有磁贴配置key，使用默认配置
-    if (targetKey == null || targetKey.isEmpty) {
+    final connectAll =
+        !isTileStart && await dataPersistence.loadAutoConnectAll();
+    if ((targetKey == null || targetKey.isEmpty) && !connectAll) {
       targetKey = await dataPersistence.loadDefaultKey();
       debugPrint('使用默认配置key: $targetKey');
     }
 
-    if (targetKey == null || targetKey.isEmpty) {
+    if ((targetKey == null || targetKey.isEmpty) && !connectAll) {
       // 如果是从磁贴启动但没有配置，提示用户
       if (isTileStart && mounted) {
         showTopToast(context, '请先在配置页面设置默认配置', isSuccess: false);
@@ -370,8 +373,9 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
 
     final configs = await dataPersistence.loadData();
-    final config = configs.where((c) => c.itemKey == targetKey).firstOrNull;
-    if (config == null) {
+    final targets = selectStartupConnections(configs,
+        defaultKey: targetKey, all: connectAll);
+    if (targets.isEmpty) {
       if (isTileStart && mounted) {
         showTopToast(context, '配置不存在，请重新设置', isSuccess: false);
       }
@@ -380,7 +384,8 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
 
     // 直接连接选中的配置
     if (mounted) {
-      _connectToConfigDirectly(config);
+      await Future.wait(targets.map((config) =>
+          _connectToConfigDirectly(config, showProgressDialog: false)));
     }
   }
 

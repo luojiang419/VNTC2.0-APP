@@ -149,7 +149,8 @@ Future<void> main(List<String> args) async {
     for (final arg in Platform.executableArguments)
       if (arg.startsWith('--')) arg,
   ];
-  isSilentStart = Platform.isWindows && startupArgs.contains('--silent');
+  isSilentStart = (Platform.isWindows || Platform.isMacOS) &&
+      startupArgs.contains('--silent');
 
   _writeBootTrace('main enter args=${startupArgs.length}');
   final updateSession = AppUpdateSession.tryParse(startupArgs);
@@ -200,6 +201,9 @@ Future<void> main(List<String> args) async {
   _writeBootTrace('before RustLib.init');
   await RustLib.init();
   _writeBootTrace('after RustLib.init');
+  if (Platform.isMacOS) {
+    await DataPersistence().synchronizeMacosStartupConfiguration();
+  }
 
   // Windows: 初始化配置管理器
   if (Platform.isWindows) {

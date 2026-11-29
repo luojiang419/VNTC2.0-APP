@@ -5,7 +5,7 @@ import 'package:uuid/uuid.dart';
 
 /// 特权仅用于安装 root 持有的 launchd 服务；GUI 始终使用登录用户身份。
 class MacosVntService {
-  static const buildId = 'mac-service-v1';
+  static const buildId = 'mac-service-v2';
   static final MacosVntService instance = MacosVntService();
   String? _socketPath;
 
@@ -50,12 +50,15 @@ class MacosVntService {
     String command, {
     String? configKey,
     Map<String, dynamic>? configuration,
+    Map<String, dynamic>? startupConfigurations,
   }) async {
     return sendRequest(await socketPath, {
       'id': const Uuid().v4(),
       'command': command,
       if (configKey != null) 'configKey': configKey,
       if (configuration != null) 'configuration': configuration,
+      if (startupConfigurations != null)
+        'startupConfigurations': startupConfigurations,
     });
   }
 

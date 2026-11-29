@@ -19,7 +19,7 @@ use crate::api::vnt_api::{
     RustRegisterInfo, VntApi, VntConfig, VntEventSink,
 };
 
-const BUILD_ID: &str = "mac-service-v1";
+const BUILD_ID: &str = "mac-service-v2";
 const SERVICE_ROOT: &str = "/Library/Application Support/VNTC/Service";
 
 #[derive(Clone)]
@@ -92,6 +92,7 @@ struct Service {
     connections: HashMap<String, Connection>,
     configurations: HashMap<String, Value>,
     state_file: PathBuf,
+    startup_file: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +103,7 @@ struct Request {
     #[serde(default)]
     config_key: String,
     configuration: Option<Value>,
+    startup_configurations: Option<HashMap<String, Value>>,
 }
 
 impl Service {
@@ -130,6 +132,19 @@ impl Service {
     fn handle(&mut self, request: &Request) -> anyhow::Result<Value> {
         match request.command.as_str() {
             "ping" => Ok(json!({"buildId":BUILD_ID})),
+            "configureStartup" => {
+                let configurations = request
+                    .startup_configurations
+                    .as_ref()
+                    .context("缺少开机连接配置")?;
+                for config in configurations.values() {
+                    let _: VntConfig = serde_json::from_value(config.clone())?;
+                }
+                let temporary = self.startup_file.with_extension("tmp");
+                fs::write(&temporary, serde_json::to_vec(configurations)?)?;
+                fs::rename(temporary, &self.startup_file)?;
+                Ok(json!({"saved":true,"count":configurations.len()}))
+            }
             "start" => self.start(
                 &request.config_key,
                 request.configuration.clone().context("缺少组网配置")?,
@@ -170,6 +185,22 @@ fn handle_client(mut stream: UnixStream, service: &Mutex<Service>) -> anyhow::Re
     Ok(())
 }
 
+fn load_startup_configurations(
+    startup_file: &std::path::Path,
+    state_file: &std::path::Path,
+) -> anyhow::Result<HashMap<String, Value>> {
+    let restore_file = if startup_file.exists() {
+        startup_file
+    } else {
+        state_file
+    };
+    if restore_file.exists() {
+        Ok(serde_json::from_slice(&fs::read(restore_file)?)?)
+    } else {
+        Ok(HashMap::new())
+    }
+}
+
 pub fn run() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--build-id") {
         println!("{BUILD_ID}");
@@ -187,15 +218,15 @@ pub fn run() -> anyhow::Result<()> {
         root.join("active.json").to_string_lossy().into(),
     )?;
     let state_file = root.join("active.json");
-    let saved: HashMap<String, Value> = if state_file.exists() {
-        serde_json::from_slice(&fs::read(&state_file)?)?
-    } else {
-        HashMap::new()
-    };
+    let startup_file = root.join("startup.json");
+    // 新版按开机策略恢复，用户手动断开/退出不会清除下次开机的选择。
+    // 首次升级沿用旧活动配置，界面启动后会同步明确的开机策略。
+    let saved = load_startup_configurations(&startup_file, &state_file)?;
     let service = Arc::new(Mutex::new(Service {
         connections: HashMap::new(),
         configurations: saved.clone(),
         state_file,
+        startup_file,
     }));
     let socket = format!("/var/run/top.wherewego.vnt-{uid}.sock");
     if std::path::Path::new(&socket).exists() {
@@ -240,19 +271,47 @@ mod tests {
                 ("second".into(), json!({"token":"private-second"})),
             ]),
             state_file: state_file.clone(),
+            startup_file: directory.join("startup.json"),
         };
+        fs::write(
+            &service.startup_file,
+            br#"{"first":{"token":"boot-first"},"second":{"token":"boot-second"}}"#,
+        )
+        .unwrap();
         let stop: Request =
             serde_json::from_value(json!({"id":"1","command":"stop","configKey":"first"})).unwrap();
         assert_eq!(service.handle(&stop).unwrap()["stopped"], true);
         let saved: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
         assert!(saved.get("first").is_none());
         assert_eq!(saved["second"]["token"], "private-second");
+        let startup = load_startup_configurations(&service.startup_file, &state_file).unwrap();
+        assert_eq!(startup.len(), 2, "手动断开不能清除下次开机策略");
         let status: Request = serde_json::from_value(json!({"id":"2","command":"list"})).unwrap();
         assert!(!service
             .handle(&status)
             .unwrap()
             .to_string()
             .contains("private-second"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn disabled_startup_does_not_restore_last_active_connections() {
+        let directory = std::env::temp_dir().join(format!("vnt-startup-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let active = directory.join("active.json");
+        let startup = directory.join("startup.json");
+        fs::write(&active, br#"{"office":{"token":"old-active"}}"#).unwrap();
+        assert_eq!(
+            load_startup_configurations(&startup, &active)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(&startup, b"{}").unwrap();
+        assert!(load_startup_configurations(&startup, &active)
+            .unwrap()
+            .is_empty());
         fs::remove_dir_all(directory).unwrap();
     }
 }

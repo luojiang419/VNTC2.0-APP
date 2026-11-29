@@ -9,6 +9,9 @@ import 'package:synchronized/synchronized.dart';
 import 'window_close_behavior.dart';
 import 'vnt/virtual_network_adapter_manager.dart';
 import 'services/vnt_service_client.dart';
+import 'services/macos_vnt_service.dart';
+import 'services/startup_connections.dart';
+import 'vnt/native_vnt_configuration.dart';
 
 class DataPersistence {
   static const String dataKey = 'data-key';
@@ -55,6 +58,7 @@ class DataPersistence {
   Future<void> saveData(List<NetworkConfig> configs) async {
     await _dataLock.synchronized(() => _saveDataUnlocked(configs));
     await synchronizeWindowsServiceConfiguration();
+    await synchronizeMacosStartupConfiguration();
   }
 
   Future<void> _saveDataUnlocked(List<NetworkConfig> configs) async {
@@ -320,6 +324,7 @@ class DataPersistence {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('is-auto-start', autoStart);
     }
+    await synchronizeMacosStartupConfiguration();
   }
 
   Future<bool?> loadSilentStart() async {
@@ -361,6 +366,35 @@ class DataPersistence {
       await prefs.setBool('is-auto-connect', autoConnect);
     }
     await synchronizeWindowsServiceConfiguration();
+    await synchronizeMacosStartupConfiguration();
+  }
+
+  Future<bool> loadAutoConnectAll() async {
+    if (!Platform.isMacOS) return false;
+    return (await SharedPreferences.getInstance())
+            .getBool('auto-connect-all') ??
+        false;
+  }
+
+  Future<void> saveAutoConnectAll(bool all) async {
+    await (await SharedPreferences.getInstance())
+        .setBool('auto-connect-all', all);
+    await synchronizeMacosStartupConfiguration();
+  }
+
+  Future<void> synchronizeMacosStartupConfiguration() async {
+    if (!Platform.isMacOS) return;
+    final enabled =
+        (await loadAutoStart() ?? false) && (await loadAutoConnect() ?? false);
+    final selected = enabled
+        ? selectStartupConnections(await loadData(),
+            defaultKey: await loadDefaultKey(), all: await loadAutoConnectAll())
+        : <NetworkConfig>[];
+    await MacosVntService.instance
+        .request('configureStartup', startupConfigurations: {
+      for (final config in selected)
+        config.itemKey: buildNativeVntConfiguration(config),
+    });
   }
 
   Future<String?> loadDefaultKey() async {
@@ -382,6 +416,7 @@ class DataPersistence {
       await prefs.setString('default-key', defaultKey);
     }
     await synchronizeWindowsServiceConfiguration();
+    await synchronizeMacosStartupConfiguration();
   }
 
   Future<bool> synchronizeWindowsServiceConfiguration() async {
@@ -587,6 +622,7 @@ class DataPersistence {
         }
       });
 
+      await synchronizeMacosStartupConfiguration();
       debugPrint('配置导入成功: ${configs.length}个配置');
     } catch (e) {
       debugPrint('配置导入失败: $e');
