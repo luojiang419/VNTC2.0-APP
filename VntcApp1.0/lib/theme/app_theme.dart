@@ -195,7 +195,19 @@ class AppTheme {
 
   /// 创建暗黑主题（支持自定义主题色）
   static ThemeData createDarkTheme(Color primaryColor) {
-    final tokens = AppThemeTokens.dark(primaryColor);
+    final base = AppThemeTokens.dark(primaryColor);
+    final tokens = Platform.isAndroid || Platform.isIOS
+        ? base.copyWith(
+            canvas: const Color(0xFF181818),
+            navigation: const Color(0xFF222222),
+            surface: const Color(0xFF222222),
+            surfaceRaised: const Color(0xFF292929),
+            surfaceMuted: const Color(0xFF2E2E2E),
+            outline: const Color(0xFF363636),
+            textPrimary: const Color(0xFFF2F2F2),
+            textSecondary: const Color(0xFFABABAB),
+          )
+        : base;
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,

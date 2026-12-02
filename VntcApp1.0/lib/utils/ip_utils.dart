@@ -99,6 +99,7 @@ class IpUtils {
   static int toIp(String mask) {
     try {
       int maskInt = int.parse(mask);
+      if (maskInt < 0 || maskInt > 32) throw const FormatException();
       return (0xFFFFFFFF << (32 - maskInt)) & 0xFFFFFFFF;
     } catch (e) {
       throw Exception("无效掩码: $mask");

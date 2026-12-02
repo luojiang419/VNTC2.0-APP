@@ -860,6 +860,7 @@ mod tests {
 impl AppState {
     pub fn get_punch_info(&self) -> Option<PunchInfo> {
         self.nat_info.get().map(|info| PunchInfo {
+            predicted_udp_endpoint: None,
             nat_info: self.filter_ip(info),
         })
     }

@@ -5,6 +5,7 @@ use crate::protocol::client_message::PunchInfo;
 use crate::protocol::ip_packet_protocol::{HEAD_LENGTH, MsgType, NetPacket};
 use crate::protocol::transmission::TransmissionBytes;
 use crate::tunnel_core::p2p::route_table::RouteTable;
+use crate::tunnel_core::p2p::transport::adaptive_punch::AdaptivePunch;
 use crate::tunnel_core::server::outbound::ServerOutbound;
 use anyhow::bail;
 use log::error;
@@ -94,6 +95,7 @@ pub struct PunchTaskContext {
     pub network: SharedNetworkAddr,
     pub server_info: ServerInfoCollection,
     pub punch_backoff: PunchBackoff,
+    pub nat_info: MyNatInfo,
     pub punch_info_getter: PunchInfoGetter,
     pub priority_queue: PunchRequestQueue,
     pub symmetric_udp_pool: SymmetricUdpPool,
@@ -193,7 +195,9 @@ pub async fn punch_task(
                 ctx.symmetric_udp_pool
                     .activate_for(punch_info.nat_info.nat_type);
 
-                let data = punch_info.encode();
+                let mut peer_offer = punch_info.clone();
+                ctx.nat_info.prepare_punch(dest_ip, &mut peer_offer).await;
+                let data = peer_offer.encode();
                 let mut net_packet = NetPacket::new(TransmissionBytes::zeroed_size(
                     HEAD_LENGTH + data.len(),
                     tunnel_to_server.encrypt_reserve(),
@@ -281,11 +285,21 @@ impl NatPuncher {
             time
         };
         let packet_crypto = self.packet_crypto.clone();
+        let adaptive_punch = self.nat_info.adaptive_punch();
         tokio::spawn(async move {
             if let Some(time) = time {
                 tokio::time::sleep(time).await;
             }
-            if let Err(e) = punch_now(puncher, src_ip, dest_ip, punch_info, packet_crypto).await {
+            if let Err(e) = punch_now(
+                puncher,
+                src_ip,
+                dest_ip,
+                punch_info,
+                packet_crypto,
+                adaptive_punch,
+            )
+            .await
+            {
                 log::warn!("punch send error {:?}", e);
             }
         });
@@ -298,6 +312,7 @@ async fn punch_now(
     dest_ip: Ipv4Addr,
     nat_info: PunchInfo,
     packet_crypto: PacketCrypto,
+    adaptive_punch: Option<Arc<AdaptivePunch>>,
 ) -> anyhow::Result<()> {
     let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
         HEAD_LENGTH + 8,
@@ -310,6 +325,11 @@ async fn punch_now(
     packet.set_payload(&crate::utils::time::now_ts_ms().to_be_bytes())?;
     packet_crypto.encrypt_in_place(&mut packet)?;
     let buf = packet.buffer();
+    if let (Some(adaptive), Some(endpoint)) = (adaptive_punch, nat_info.predicted_udp_endpoint)
+        && adaptive.try_punch(dest_ip, endpoint, buf).await
+    {
+        return Ok(());
+    }
     let punch_info = rust_p2p_core::punch::PunchInfo::new(PunchModel::all(), nat_info.nat_info);
     puncher.punch_now(Some(buf), buf, punch_info).await?;
     Ok(())

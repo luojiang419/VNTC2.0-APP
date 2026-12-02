@@ -1,55 +1,49 @@
 package top.wherewego.vnt_app.vpn;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
-/**
- * 启动VPN的配置
- *
- * @author https://github.com/lbl8603/vnt
- */
-public class DeviceConfig {
-    public int virtualIp;
-    public int virtualNetmask;
-    public int virtualGateway;
-    public int mtu;
-    public List<Route> externalRoute;
+public final class DeviceConfig {
+    final String name;
+    final int virtualIp;
+    final Route virtualNetwork;
+    final int mtu;
+    final List<Route> routes;
 
-    public DeviceConfig(int virtualIp, int virtualNetmask, int virtualGateway, int mtu, List<Route> externalRoute) {
+    public DeviceConfig(String name, int virtualIp, int virtualNetmask, int mtu,
+                        List<Route> externalRoutes) {
+        this.name = name;
         this.virtualIp = virtualIp;
-        this.virtualNetmask = virtualNetmask;
-        this.virtualGateway = virtualGateway;
+        this.virtualNetwork = new Route(virtualIp, virtualNetmask);
         this.mtu = mtu;
-        this.externalRoute = externalRoute;
+        Set<Route> uniqueRoutes = new LinkedHashSet<>();
+        uniqueRoutes.add(virtualNetwork);
+        uniqueRoutes.addAll(externalRoutes);
+        this.routes = new ArrayList<>(uniqueRoutes);
     }
 
-    public static class Route {
-        public int destination;
-        public int netmask;
+    public record Route(int destination, int netmask) {
+        public Route {
+            destination &= netmask;
+        }
 
-        public Route(int destination, int netmask) {
-            this.destination = destination;
-            this.netmask = netmask;
+        int prefixLength() {
+            return IpUtils.subnetMaskToPrefixLength(netmask);
+        }
+
+        boolean contains(int ip) {
+            return (ip & netmask) == destination;
+        }
+
+        boolean isWithin(Route other) {
+            return prefixLength() >= other.prefixLength() && other.contains(destination);
         }
 
         @Override
         public String toString() {
-            return "Route{" +
-                    "destination=" + destination +
-                    ", netmask=" + netmask +
-                    '}';
+            return IpUtils.intToIpAddress(destination) + "/" + prefixLength();
         }
     }
-
-    @Override
-    public String toString() {
-        return "DeviceConfig{" +
-                "virtualIp=" + virtualIp +
-                ", virtualNetmask=" + virtualNetmask +
-                ", virtualGateway=" + virtualGateway +
-                ", mtu=" + mtu +
-                ", externalRoute=" + externalRoute +
-                '}';
-    }
 }
-
-

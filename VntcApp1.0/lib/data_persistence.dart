@@ -9,6 +9,9 @@ import 'package:synchronized/synchronized.dart';
 import 'window_close_behavior.dart';
 import 'vnt/virtual_network_adapter_manager.dart';
 import 'services/vnt_service_client.dart';
+import 'services/macos_vnt_service.dart';
+import 'services/startup_connections.dart';
+import 'vnt/native_vnt_configuration.dart';
 
 class DataPersistence {
   static const String dataKey = 'data-key';
@@ -26,6 +29,8 @@ class DataPersistence {
     'is-close-app',
   };
   static final Lock _dataLock = Lock();
+  static final ValueNotifier<WindowCloseBehavior?> windowCloseBehaviorChanges =
+      ValueNotifier(null);
   static final VntServiceClient _vntServiceClient = VntServiceClient();
 
   ConfigManager? _configManager;
@@ -53,6 +58,7 @@ class DataPersistence {
   Future<void> saveData(List<NetworkConfig> configs) async {
     await _dataLock.synchronized(() => _saveDataUnlocked(configs));
     await synchronizeWindowsServiceConfiguration();
+    await synchronizeMacosStartupConfiguration();
   }
 
   Future<void> _saveDataUnlocked(List<NetworkConfig> configs) async {
@@ -277,6 +283,7 @@ class DataPersistence {
 
   Future<void> saveWindowCloseBehavior(WindowCloseBehavior behavior) async {
     await saveCloseApp(behavior.persistedValue);
+    windowCloseBehaviorChanges.value = behavior;
   }
 
   Future<bool> loadAlwaysOnTop() async {
@@ -317,6 +324,7 @@ class DataPersistence {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('is-auto-start', autoStart);
     }
+    await synchronizeMacosStartupConfiguration();
   }
 
   Future<bool?> loadSilentStart() async {
@@ -358,6 +366,35 @@ class DataPersistence {
       await prefs.setBool('is-auto-connect', autoConnect);
     }
     await synchronizeWindowsServiceConfiguration();
+    await synchronizeMacosStartupConfiguration();
+  }
+
+  Future<bool> loadAutoConnectAll() async {
+    if (!Platform.isMacOS) return false;
+    return (await SharedPreferences.getInstance())
+            .getBool('auto-connect-all') ??
+        false;
+  }
+
+  Future<void> saveAutoConnectAll(bool all) async {
+    await (await SharedPreferences.getInstance())
+        .setBool('auto-connect-all', all);
+    await synchronizeMacosStartupConfiguration();
+  }
+
+  Future<void> synchronizeMacosStartupConfiguration() async {
+    if (!Platform.isMacOS) return;
+    final enabled =
+        (await loadAutoStart() ?? false) && (await loadAutoConnect() ?? false);
+    final selected = enabled
+        ? selectStartupConnections(await loadData(),
+            defaultKey: await loadDefaultKey(), all: await loadAutoConnectAll())
+        : <NetworkConfig>[];
+    await MacosVntService.instance
+        .request('configureStartup', startupConfigurations: {
+      for (final config in selected)
+        config.itemKey: buildNativeVntConfiguration(config),
+    });
   }
 
   Future<String?> loadDefaultKey() async {
@@ -379,6 +416,7 @@ class DataPersistence {
       await prefs.setString('default-key', defaultKey);
     }
     await synchronizeWindowsServiceConfiguration();
+    await synchronizeMacosStartupConfiguration();
   }
 
   Future<bool> synchronizeWindowsServiceConfiguration() async {
@@ -584,6 +622,7 @@ class DataPersistence {
         }
       });
 
+      await synchronizeMacosStartupConfiguration();
       debugPrint('配置导入成功: ${configs.length}个配置');
     } catch (e) {
       debugPrint('配置导入失败: $e');
@@ -641,6 +680,38 @@ class DataPersistence {
       debugPrint('单个配置导入失败: $e');
       rethrow;
     }
+  }
+
+  NetworkConfig parseSingleConfigText(String content) {
+    final json = jsonDecode(content.trim());
+    if (json is! Map<String, dynamic> || json.containsKey('configs')) {
+      throw const FormatException('请选择单个组网配置 JSON');
+    }
+    final configJson = json.containsKey('config') ? json['config'] : json;
+    if (configJson is! Map<String, dynamic>) {
+      throw const FormatException('配置内容必须为 JSON 对象');
+    }
+    final config = NetworkConfig.fromJson(configJson);
+    if (config.configName.isEmpty || config.serverAddress.isEmpty) {
+      throw const FormatException('配置缺少组网名称或服务器地址');
+    }
+    return config;
+  }
+
+  Future<NetworkConfig> addImportedConfig(NetworkConfig config) {
+    return _dataLock.synchronized(() async {
+      final configs = await _loadDataUnlocked();
+      final originalName = config.configName;
+      for (var suffix = 2;
+          configs.any((item) => item.configName == config.configName);
+          suffix++) {
+        config.configName = '$originalName（$suffix）';
+      }
+      config.itemKey = const Uuid().v4();
+      configs.add(config);
+      await _saveDataUnlocked(configs);
+      return config;
+    });
   }
 
   _WindowsImportValues _buildWindowsImportValues(

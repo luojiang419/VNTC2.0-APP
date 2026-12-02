@@ -203,15 +203,31 @@ class ChatTransportService {
       return;
     }
     try {
-      _server = await ServerSocket.bind(
-        InternetAddress.anyIPv4,
-        listenPort ?? ChatConstants.transportPort,
-        shared: true,
-      );
+      final ports = listenPort != null
+          ? <int>[listenPort]
+          : Platform.isWindows && _transportPortCandidates.isNotEmpty
+              ? _transportPortCandidates
+              : const <int>[ChatConstants.transportPort];
+      for (final port in ports) {
+        try {
+          _server = await ServerSocket.bind(
+            InternetAddress.anyIPv4,
+            port,
+            shared: true,
+          );
+          break;
+        } on SocketException catch (error) {
+          if (port == ports.last) {
+            rethrow;
+          }
+          await ChatLog.write('聊天 TCP 端口 $port 绑定失败，尝试备用端口: $error');
+        }
+      }
+      final server = _server!;
+      server.listen(_handleClient);
       await ChatLog.write(
-        '聊天 TCP 监听已启动 address=${_server!.address.address} port=${_server!.port}',
+        '聊天 TCP 监听已启动 address=${server.address.address} port=${server.port}',
       );
-      _server!.listen(_handleClient);
     } catch (error) {
       await ChatLog.write('聊天 TCP 监听启动失败: $error');
       rethrow;

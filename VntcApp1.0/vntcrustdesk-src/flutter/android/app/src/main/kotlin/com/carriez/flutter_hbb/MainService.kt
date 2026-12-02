@@ -67,15 +67,14 @@ class MainService : Service() {
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
     fun rustPointerInput(kind: Int, mask: Int, x: Int, y: Int) {
-        // turn on screen with LEFT_DOWN when screen off
-        if (!powerManager.isInteractive && (kind == 0 || mask == LEFT_DOWN)) {
-            if (wakeLock.isHeld) {
-                Log.d(logTag, "Turn on Screen, WakeLock release")
-                wakeLock.release()
+        if (!isReady) return
+        if (!powerManager.isInteractive) {
+            if (kind == 0 || mask == LEFT_DOWN) {
+                wakeScreenForAssistance()
             }
-            Log.d(logTag,"Turn on Screen")
-            wakeLock.acquire(5000)
-        } else {
+            return
+        }
+        if (!keyguardManager.isDeviceLocked) {
             when (kind) {
                 0 -> { // touch
                     InputService.ctx?.onTouchInput(mask, x, y)
@@ -92,7 +91,9 @@ class MainService : Service() {
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
     fun rustKeyEventInput(input: ByteArray) {
-        InputService.ctx?.onKeyEvent(input)
+        if (isReady && powerManager.isInteractive && !keyguardManager.isDeviceLocked) {
+            InputService.ctx?.onKeyEvent(input)
+        }
     }
 
     @Keep
@@ -129,7 +130,10 @@ class MainService : Service() {
                         translate("Share screen")
                     }
                     if (authorized) {
-                        if (!isFileTransfer && !isStart) {
+                        val sharesScreen = !isFileTransfer && !jsonObject.optBoolean("is_terminal") &&
+                            !jsonObject.optBoolean("is_view_camera") && jsonObject.optString("port_forward").isEmpty()
+                        if (sharesScreen && isReady) {
+                            wakeScreenForAssistance()
                             startCapture()
                         }
                         onClientAuthorizedNotification(id, type, username, peerId)
@@ -194,7 +198,16 @@ class MainService : Service() {
     private var serviceHandler: Handler? = null
 
     private val powerManager: PowerManager by lazy { applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager }
+    private val keyguardManager by lazy { getSystemService(KEYGUARD_SERVICE) as KeyguardManager }
     private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
+
+    @Synchronized
+    private fun wakeScreenForAssistance() {
+        if (!powerManager.isInteractive && !wakeLock.isHeld) {
+            wakeLock.acquire(5000L)
+            Log.i(logTag, "Requested screen wake for remote assistance")
+        }
+    }
 
     companion object {
         @Volatile
@@ -247,6 +260,12 @@ class MainService : Service() {
         fun stop(context: Context) {
             instance?.destroy() ?: context.stopService(Intent(context, MainService::class.java))
         }
+
+        @JvmStatic fun webHost(): MainService =
+            instance?.takeIf { isReady && !it.destroying } ?: error("请先在本机启动屏幕共享")
+
+        @JvmStatic fun startAuthorizedCapture(): Boolean =
+            instance?.takeIf { isReady && !it.destroying }?.startCapture() == true
     }
 
     private val logTag = "LOG_SERVICE"
@@ -257,6 +276,49 @@ class MainService : Service() {
 
     // video
     private var mediaProjection: MediaProjection? = null
+    @Volatile private var webCapture: WebAssistCapture? = null
+    private var nativeCaptureRequested = false
+
+    @Synchronized
+    fun beginWebCapture(): String {
+        check(isReady && InputService.isOpen) { "请先授权屏幕录制并连接无障碍输入服务" }
+        val capture = WebAssistCapture()
+        webCapture = capture
+        return capture.id
+    }
+
+    @Synchronized
+    fun activateWebCapture(id: String) {
+        check(webCapture?.id == id && isReady && !keyguardManager.isKeyguardLocked &&
+            powerManager.isInteractive && startSharedCapture()) { "请在被控手机上解锁并重新发起协助" }
+        webCapture?.active = true
+    }
+
+    @Synchronized
+    fun endWebCapture(id: String) {
+        if (webCapture?.id != id) return
+        webCapture = null
+        if (isStart && !nativeCaptureRequested) stopSharedCapture()
+    }
+
+    fun webFrame(id: String): ByteArray? {
+        val capture = webCapture
+        check(capture != null && capture.id == id && isReady && powerManager.isInteractive &&
+            !keyguardManager.isKeyguardLocked) { "网页协助已结束或设备已锁屏" }
+        return capture.frame
+    }
+
+    fun webGesture(id: String, points: List<Double>, duration: Long): Boolean {
+        if (webFrame(id) == null || points.size != 4 ||
+            points.any { !it.isFinite() || it !in 0.0..1.0 }) return false
+        val width = (SCREEN_INFO.width * SCREEN_INFO.scale - 1).coerceAtLeast(0)
+        val height = (SCREEN_INFO.height * SCREEN_INFO.scale - 1).coerceAtLeast(0)
+        val path = android.graphics.Path().apply {
+            moveTo((points[0] * width).toFloat(), (points[1] * height).toFloat())
+            lineTo((points[2] * width).toFloat(), (points[3] * height).toFloat())
+        }
+        return InputService.ctx?.webGesture(path, duration.coerceIn(50, 1500)) == true
+    }
     private var destroying = false
     private var surface: Surface? = null
     private val sendVP9Thread = Executors.newSingleThreadExecutor()
@@ -381,9 +443,9 @@ class MainService : Service() {
                 SCREEN_INFO.scale = scale
                 SCREEN_INFO.dpi = dpi
                 if (isStart) {
-                    stopCapture()
+                    stopSharedCapture()
                     FFI.refreshScreen()
-                    startCapture()
+                    startSharedCapture()
                 } else {
                     FFI.refreshScreen()
                 }
@@ -498,6 +560,8 @@ class MainService : Service() {
                                 val buffer = planes[0].buffer
                                 buffer.rewind()
                                 FFI.onVideoFrameUpdate(buffer)
+                                webCapture?.takeIf { it.active && powerManager.isInteractive &&
+                                    !keyguardManager.isKeyguardLocked }?.update(image)
                             }
                         } catch (ignored: java.lang.Exception) {
                         }
@@ -518,6 +582,11 @@ class MainService : Service() {
 
     @Synchronized
     fun startCapture(): Boolean {
+        return startSharedCapture().also { nativeCaptureRequested = it }
+    }
+
+    @Synchronized
+    private fun startSharedCapture(): Boolean {
         if (isStart) {
             return true
         }
@@ -541,7 +610,7 @@ class MainService : Service() {
         }
         if (!displayStarted) {
             Log.e(logTag, "startCapture failed: virtual display was not created")
-            stopCapture()
+            stopSharedCapture()
             invalidateMediaProjection("virtual_display_failed")
             return false
         }
@@ -564,6 +633,12 @@ class MainService : Service() {
 
     @Synchronized
     fun stopCapture() {
+        nativeCaptureRequested = false
+        if (webCapture?.active != true) stopSharedCapture()
+    }
+
+    @Synchronized
+    private fun stopSharedCapture() {
         Log.d(logTag, "Stop Capture")
         FFI.setFrameRawEnable("video",false)
         _isStart = false
@@ -649,7 +724,7 @@ class MainService : Service() {
         mediaProjection = null
         _isReady = false
         _isAudioStart = false
-
+        webCapture = null
         stopCapture()
         try {
             virtualDisplay?.release()

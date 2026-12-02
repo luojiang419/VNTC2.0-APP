@@ -20,6 +20,9 @@ import 'package:vnt_app/pages/about_page.dart';
 import 'package:vnt_app/pages/remote_assist_page.dart';
 import 'package:vnt_app/pages/chat_page.dart';
 import 'package:vnt_app/pages/compact_chat_page.dart';
+import 'package:vnt_app/pages/mobile_config_import.dart';
+import 'package:vnt_app/widgets/mobile_a_surface.dart';
+import 'package:vnt_app/widgets/mobile_a_options.dart';
 import 'package:vnt_app/remote_assist/remote_assist_constants.dart';
 import 'package:vnt_app/screenshot/system_screenshot_service.dart';
 import 'package:vnt_app/vnt/vnt_manager.dart';
@@ -32,7 +35,7 @@ import 'package:vnt_app/src/rust/api/vnt_api.dart';
 import 'package:vnt_app/widgets/custom_title_bar.dart';
 import 'package:vnt_app/widgets/dashboard_config_panel.dart';
 import 'package:vnt_app/system_tray_manager.dart';
-import 'package:vnt_app/ios_vpn_service.dart';
+import 'package:vnt_app/services/startup_connections.dart';
 
 /// 主导航框架 - 响应式布局，支持侧边栏和底部导航
 class MainNavigationShell extends StatefulWidget {
@@ -53,11 +56,14 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
   VoidCallback? _refreshConfigList;
   VoidCallback? _refreshSettings;
   Future<void> Function()? _importSingleConfig;
+  Future<void> Function(NetworkConfig)? _exportSingleConfig;
   int _configRevision = 0;
   final AppExperiencePreferences _experiencePreferences =
       AppExperiencePreferences();
   AppExperienceMode _experienceMode = AppExperienceMode.regular;
   StreamSubscription<ScreenshotCaptureResult>? _screenshotCaptureSubscription;
+
+  bool get _mobile => Platform.isAndroid || Platform.isIOS;
 
   bool get _showChatPage => true;
   bool get _showRemoteAssistPage =>
@@ -113,7 +119,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
 
   int get _settingsIndex => _configIndex + 1;
 
-  int get _chatIndex => 2;
+  int get _chatIndex => _mobile ? 1 : 2;
 
   int get _remoteAssistIndex => _chatIndex + (_showChatPage ? 1 : 0);
 
@@ -175,7 +181,10 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
   }
 
   Future<void> _changeProfessionalMode(bool enableProfessionalMode) async {
-    if (enableProfessionalMode && !_experienceMode.isProfessional) {
+    if (enableProfessionalMode &&
+        !_experienceMode.isProfessional &&
+        !Platform.isAndroid &&
+        !Platform.isIOS) {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
@@ -357,12 +366,14 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
 
     // 如果没有磁贴配置key，使用默认配置
-    if (targetKey == null || targetKey.isEmpty) {
+    final connectAll =
+        !isTileStart && await dataPersistence.loadAutoConnectAll();
+    if ((targetKey == null || targetKey.isEmpty) && !connectAll) {
       targetKey = await dataPersistence.loadDefaultKey();
       debugPrint('使用默认配置key: $targetKey');
     }
 
-    if (targetKey == null || targetKey.isEmpty) {
+    if ((targetKey == null || targetKey.isEmpty) && !connectAll) {
       // 如果是从磁贴启动但没有配置，提示用户
       if (isTileStart && mounted) {
         showTopToast(context, '请先在配置页面设置默认配置', isSuccess: false);
@@ -371,8 +382,9 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
 
     final configs = await dataPersistence.loadData();
-    final config = configs.where((c) => c.itemKey == targetKey).firstOrNull;
-    if (config == null) {
+    final targets = selectStartupConnections(configs,
+        defaultKey: targetKey, all: connectAll);
+    if (targets.isEmpty) {
       if (isTileStart && mounted) {
         showTopToast(context, '配置不存在，请重新设置', isSuccess: false);
       }
@@ -381,7 +393,8 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
 
     // 直接连接选中的配置
     if (mounted) {
-      _connectToConfigDirectly(config);
+      await Future.wait(targets.map((config) =>
+          _connectToConfigDirectly(config, showProgressDialog: false)));
     }
   }
 
@@ -403,6 +416,13 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
   }
 
   Future<NetworkConfig?> _openConfigEditor(NetworkConfig? config) async {
+    if (_mobile) {
+      return showMobileASheet<NetworkConfig>(
+        context,
+        maxWidth: 520,
+        builder: (_) => NetworkConfigInputPage(config: config, mobileA: true),
+      );
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return showDialog<NetworkConfig>(
       context: context,
@@ -454,6 +474,12 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
   }
 
   Future<void> _importConfigFromDashboard() async {
+    if (_mobile) {
+      if (await importMobileConfig(context) && mounted) {
+        _notifyConfigDataChanged();
+      }
+      return;
+    }
     final importConfig = _importSingleConfig;
     if (importConfig == null) {
       showTopToast(context, '配置导入功能正在初始化，请稍后重试', isSuccess: false);
@@ -534,24 +560,15 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
       return DashboardConfigActionResult.failure(message);
     }
 
-    final activeConfig =
-        Platform.isIOS ? _selectedConfig : vntManager.getOne()?.networkConfig;
+    final activeConfig = vntManager.getOne()?.networkConfig;
     if (!vntManager.supportMultiple() &&
         activeConfig != null &&
         activeConfig.itemKey != config.itemKey) {
-      final message = '移动端受系统单 VPN 通道限制，请先断开“${activeConfig.configName}”';
+      final message = '当前连接模式一次只能连接一个配置，请先断开“${activeConfig.configName}”';
       if (mounted && showImmediateResult) {
         showTopToast(context, message, isSuccess: false);
       }
       return DashboardConfigActionResult.failure(message);
-    }
-
-    // iOS使用VPN连接
-    if (Platform.isIOS) {
-      return _connectViaIOSVPN(
-        config,
-        showImmediateResult: showImmediateResult,
-      );
     }
 
     if (vntManager.systemServiceModeActive) {
@@ -571,7 +588,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
       }
     }
 
-    // 其他平台使用Rust直接连接
+    // 通过平台连接工厂启动组网
     // 显示连接中对话框
     BuildContext? dialogContext;
     bool dialogOpen = false;
@@ -793,76 +810,11 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
   }
 
-  /// iOS VPN连接
-  Future<DashboardConfigActionResult> _connectViaIOSVPN(
-    NetworkConfig config, {
-    bool showImmediateResult = true,
-  }) async {
-    try {
-      debugPrint('[iOS VPN] Starting VPN connection for: ${config.configName}');
-
-      // 保存配置到App Group
-      await IOSVPNService.saveConfig(
-        serverAddress: config.serverAddress,
-        token: config.token,
-      );
-
-      // 启动VPN
-      final success = await IOSVPNService.startVPN(
-        serverAddress: config.serverAddress,
-        token: config.token,
-        deviceName: config.deviceName,
-      );
-
-      if (success) {
-        // iOS VPN连接成功，更新UI状态
-        if (mounted) {
-          setState(() {
-            _selectedConfig = config;
-          });
-        }
-
-        if (mounted && showImmediateResult) {
-          showTopToast(context, '[${config.configName}] VPN连接成功',
-              isSuccess: true);
-        }
-
-        debugPrint('[iOS VPN] Connection successful');
-        return DashboardConfigActionResult.success(
-          '[${config.configName}] VPN 连接成功',
-        );
-      } else {
-        final message = '[${config.configName}] VPN连接失败，请确认已添加VPN权限';
-        if (mounted && showImmediateResult) {
-          showTopToast(context, message, isSuccess: false);
-        }
-        debugPrint('[iOS VPN] Connection failed');
-        return DashboardConfigActionResult.failure(message);
-      }
-    } catch (e) {
-      debugPrint('[iOS VPN] Connection error: $e');
-      final message = '[${config.configName}] VPN连接异常: $e';
-      if (mounted && showImmediateResult) {
-        showTopToast(context, message, isSuccess: false);
-      }
-      return DashboardConfigActionResult.failure(message);
-    }
-  }
-
   Future<DashboardConfigActionResult> _disconnectDashboardConfig(
     NetworkConfig config,
   ) async {
     try {
-      if (Platform.isIOS) {
-        final stopped = await IOSVPNService.stopVPN();
-        if (!stopped) {
-          return DashboardConfigActionResult.failure(
-            '[${config.configName}] VPN 断开失败',
-          );
-        }
-      } else {
-        await vntManager.remove(config.itemKey);
-      }
+      await vntManager.remove(config.itemKey);
       if (mounted && _selectedConfig?.itemKey == config.itemKey) {
         setState(() => _selectedConfig = null);
       }
@@ -896,8 +848,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     }
 
     if (!vntManager.supportMultiple()) {
-      final activeConfig =
-          Platform.isIOS ? _selectedConfig : vntManager.getOne()?.networkConfig;
+      final activeConfig = vntManager.getOne()?.networkConfig;
       if (activeConfig != null) {
         return DashboardBatchConnectResult(
           requestedCount: configs.length,
@@ -966,7 +917,8 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     final screenWidth = MediaQuery.of(context).size.width;
     final isWideScreen = screenWidth > 800;
     final isMediumScreen = screenWidth > 600 && screenWidth <= 800;
-    final showProfessionalNavigation = _experienceMode.isProfessional;
+    final showProfessionalNavigation =
+        !_mobile && _experienceMode.isProfessional;
     final useProfessionalBottomDock =
         showProfessionalNavigation && !isWideScreen && !isMediumScreen;
     final useCompactModeDock = !showProfessionalNavigation;
@@ -1002,7 +954,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
 
                 // 主内容区域
                 Expanded(
-                  child: _buildPageContent(),
+                  child: _mobile ? _buildMobilePages() : _buildPageContent(),
                 ),
               ],
             ),
@@ -1019,6 +971,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
   }
 
   Widget _buildCompactModeDock(bool isDark) {
+    final mobile = Platform.isAndroid || Platform.isIOS;
     final destinations = <_CompactNavDestination>[
       const _CompactNavDestination(
         index: 0,
@@ -1039,115 +992,140 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
         label: '远程',
       ),
     ];
-    final primaryColor = Theme.of(context).primaryColor;
+    final primaryColor = mobile
+        ? (isDark ? const Color(0xFF206E64) : const Color(0xFF087F73))
+        : Theme.of(context).primaryColor;
     final tokens = context.themeTokens;
     final windowWidth = MediaQuery.sizeOf(context).width;
     final compact = windowWidth < 520;
     final inactiveColor =
         isDark ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary;
 
-    return SafeArea(
-      top: false,
-      child: Center(
-        heightFactor: 1,
-        child: Container(
-          key: const ValueKey('compact-mode-bottom-dock'),
-          constraints: const BoxConstraints(maxWidth: 420),
-          margin: EdgeInsets.fromLTRB(
-            compact ? 12 : 20,
-            0,
-            compact ? 12 : 20,
-            compact ? 10 : 14,
-          ),
-          padding: EdgeInsets.all(compact ? 6 : 8),
-          decoration: BoxDecoration(
-            color: tokens.navigation.withValues(alpha: 0.96),
-            borderRadius: BorderRadius.circular(compact ? 24 : 28),
-            border: Border.all(color: tokens.outline),
-            boxShadow: [
-              BoxShadow(
-                color: tokens.shadow,
-                blurRadius: 26,
-                offset: const Offset(0, 10),
-              ),
-            ],
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: destinations.map((destination) {
-              final selected = _selectedIndex == destination.index;
-              return Expanded(
-                child: Semantics(
-                  button: true,
-                  selected: selected,
-                  label: destination.label,
-                  child: InkWell(
-                    key: ValueKey('compact-dock-${destination.label}'),
-                    onTap: () => setState(
-                      () => _selectedIndex = destination.index,
-                    ),
+    final dock = Container(
+      key: const ValueKey('compact-mode-bottom-dock'),
+      constraints: mobile ? null : const BoxConstraints(maxWidth: 420),
+      margin: mobile
+          ? null
+          : EdgeInsets.fromLTRB(
+              compact ? 12 : 20,
+              0,
+              compact ? 12 : 20,
+              compact ? 10 : 14,
+            ),
+      padding: EdgeInsets.all(mobile
+          ? 4
+          : compact
+              ? 6
+              : 8),
+      decoration: mobile
+          ? null
+          : BoxDecoration(
+              color: tokens.navigation.withValues(alpha: 0.96),
+              borderRadius: BorderRadius.circular(compact ? 24 : 28),
+              border: Border.all(color: tokens.outline),
+              boxShadow: [
+                BoxShadow(
+                  color: tokens.shadow,
+                  blurRadius: 26,
+                  offset: const Offset(0, 10),
+                ),
+              ],
+            ),
+      child: Row(
+        mainAxisSize: mobile ? MainAxisSize.max : MainAxisSize.min,
+        children: destinations.map((destination) {
+          final selected = _selectedIndex == destination.index;
+          return Expanded(
+            child: Semantics(
+              button: true,
+              selected: selected,
+              label: destination.label,
+              child: InkWell(
+                key: ValueKey('compact-dock-${destination.label}'),
+                onTap: () => setState(
+                  () => _selectedIndex = destination.index,
+                ),
+                borderRadius: BorderRadius.circular(compact ? 18 : 20),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  constraints: mobile
+                      ? const BoxConstraints(minHeight: 44)
+                      : const BoxConstraints(minWidth: 88),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: mobile
+                        ? 4
+                        : compact
+                            ? 12
+                            : 18,
+                    vertical: mobile
+                        ? 4
+                        : compact
+                            ? 7
+                            : 9,
+                  ),
+                  decoration: BoxDecoration(
+                    gradient: selected
+                        ? LinearGradient(
+                            colors: [
+                              primaryColor,
+                              primaryColor.withValues(alpha: 0.82),
+                            ],
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                          )
+                        : null,
                     borderRadius: BorderRadius.circular(compact ? 18 : 20),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeOutCubic,
-                      constraints: const BoxConstraints(minWidth: 88),
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 12 : 18,
-                        vertical: compact ? 7 : 9,
-                      ),
-                      decoration: BoxDecoration(
-                        gradient: selected
-                            ? LinearGradient(
-                                colors: [
-                                  primaryColor,
-                                  primaryColor.withValues(alpha: 0.82),
-                                ],
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                              )
-                            : null,
-                        borderRadius: BorderRadius.circular(compact ? 18 : 20),
-                        boxShadow: selected
-                            ? [
-                                BoxShadow(
-                                  color: primaryColor.withValues(alpha: 0.24),
-                                  blurRadius: 12,
-                                  offset: const Offset(0, 4),
-                                ),
-                              ]
-                            : null,
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            selected
-                                ? destination.activeIcon
-                                : destination.icon,
-                            color: selected ? Colors.white : inactiveColor,
-                            size: compact ? 20 : 22,
-                          ),
-                          SizedBox(height: compact ? 2 : 4),
-                          Text(
-                            destination.label,
-                            style: TextStyle(
-                              fontSize: compact ? 10 : 11,
-                              fontWeight:
-                                  selected ? FontWeight.w700 : FontWeight.w500,
-                              color: selected ? Colors.white : inactiveColor,
+                    boxShadow: selected
+                        ? [
+                            BoxShadow(
+                              color: primaryColor.withValues(alpha: 0.24),
+                              blurRadius: 12,
+                              offset: const Offset(0, 4),
                             ),
-                          ),
-                        ],
+                          ]
+                        : null,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        selected ? destination.activeIcon : destination.icon,
+                        color: selected ? Colors.white : inactiveColor,
+                        size: compact ? 20 : 22,
                       ),
-                    ),
+                      SizedBox(height: compact ? 2 : 4),
+                      Text(
+                        destination.label,
+                        style: TextStyle(
+                          fontSize: mobile
+                              ? 12
+                              : compact
+                                  ? 10
+                                  : 11,
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w500,
+                          color: selected ? Colors.white : inactiveColor,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              );
-            }).toList(growable: false),
-          ),
-        ),
+              ),
+            ),
+          );
+        }).toList(growable: false),
       ),
     );
+    return mobile
+        ? DecoratedBox(
+            decoration: BoxDecoration(
+              color: tokens.navigation,
+              border: Border(top: BorderSide(color: tokens.outline)),
+            ),
+            child: SafeArea(top: false, child: dock),
+          )
+        : SafeArea(top: false, child: Center(heightFactor: 1, child: dock));
   }
 
   Widget _buildSideNavigation(bool isDark, bool isExpanded) {
@@ -1520,6 +1498,93 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     );
   }
 
+  Widget _mobileOptions() => MobileAOptions(
+        professional: _experienceMode.isProfessional,
+        onModeChanged: _changeProfessionalMode,
+      );
+
+  Widget _buildMobilePages() => IndexedStack(
+        key: const ValueKey('mobile-a-pages'),
+        index: _selectedIndex,
+        children: [
+          _buildDashboard(),
+          CompactChatPage(
+            professional: _experienceMode.isProfessional,
+            mobileActive: _selectedIndex == _chatIndex,
+            mobileOptions: _mobileOptions(),
+            onOpenGroups: () => setState(() => _selectedIndex = 0),
+          ),
+          RemoteAssistPage(
+            compactMode: !_experienceMode.isProfessional,
+            mobileModeChanged: _changeProfessionalMode,
+          ),
+        ],
+      );
+
+  Widget _buildDashboard() => DashboardPage(
+        configRevision: _configRevision,
+        onEditDefaultConfig: _editDefaultConfigFromDashboard,
+        onEditConfig: _editConfigFromDashboard,
+        onCreateConfig: _createConfigFromDashboard,
+        onImportConfig: _importConfigFromDashboard,
+        onExportConfig: _mobile
+            ? (config) => exportMobileConfig(context, config)
+            : (config) async => await _exportSingleConfig?.call(config),
+        isProfessionalMode: _experienceMode.isProfessional,
+        onProfessionalModeChanged: _changeProfessionalMode,
+        mobileOptions: _mobile ? _mobileOptions() : null,
+        onConnectConfig: (config) => _connectToConfigDirectly(
+          config,
+          showProgressDialog: false,
+          showImmediateResult: false,
+        ),
+        onDisconnectConfig: _disconnectDashboardConfig,
+        isConfigConnected: (config) =>
+            vntManager.hasConnectionItem(config.itemKey),
+        onConnectAll: _connectAllDashboardConfigs,
+        onConfigsChanged: _notifyConfigDataChanged,
+        onNavigateToSettings: _mobile
+            ? null
+            : () => setState(() => _selectedIndex = _settingsIndex),
+        onDisconnect: () async {
+          await vntManager.removeAll();
+
+          if (mounted) {
+            setState(() => _selectedConfig = null);
+          }
+
+          // 更新系统托盘
+          await SystemTrayManager().updateMenu();
+          await SystemTrayManager().updateTooltip();
+        },
+        onConnect: _mobile
+            ? null
+            : () async {
+                // 尝试连接默认配置
+                debugPrint('Dashboard onConnect called');
+                final dataPersistence = DataPersistence();
+                final defaultKey = await dataPersistence.loadDefaultKey();
+                debugPrint('Default key: $defaultKey');
+                if (defaultKey != null && defaultKey.isNotEmpty) {
+                  final configs = await dataPersistence.loadData();
+                  final config =
+                      configs.where((c) => c.itemKey == defaultKey).firstOrNull;
+                  debugPrint('Found config: ${config?.configName}');
+                  if (config != null) {
+                    // 直接连接，不跳转页面
+                    debugPrint(
+                        'Connecting to default config: ${config.configName}');
+                    _connectToConfigDirectly(config);
+                    return;
+                  }
+                }
+                // 没有默认配置，跳转到配置页面
+                debugPrint(
+                    'No default config found, navigating to config page');
+                setState(() => _selectedIndex = _configIndex);
+              },
+      );
+
   Widget _buildPageContent() {
     final themeProvider = ThemeProvider.of(context);
 
@@ -1528,76 +1593,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
       index: _selectedIndex,
       children: [
         // 0: 仪表盘
-        DashboardPage(
-          configRevision: _configRevision,
-          onEditDefaultConfig: _editDefaultConfigFromDashboard,
-          onEditConfig: _editConfigFromDashboard,
-          onCreateConfig: _createConfigFromDashboard,
-          onImportConfig: _importConfigFromDashboard,
-          isProfessionalMode: _experienceMode.isProfessional,
-          onProfessionalModeChanged: _changeProfessionalMode,
-          onConnectConfig: (config) => _connectToConfigDirectly(
-            config,
-            showProgressDialog: false,
-            showImmediateResult: false,
-          ),
-          onDisconnectConfig: _disconnectDashboardConfig,
-          isConfigConnected: (config) => Platform.isIOS
-              ? _selectedConfig?.itemKey == config.itemKey
-              : vntManager.hasConnectionItem(config.itemKey),
-          onConnectAll: _connectAllDashboardConfigs,
-          onConfigsChanged: _notifyConfigDataChanged,
-          onNavigateToSettings: () =>
-              setState(() => _selectedIndex = _settingsIndex),
-          onDisconnect: () async {
-            if (Platform.isIOS) {
-              await IOSVPNService.stopVPN();
-            }
-            // 获取所有连接的key
-            final keys = vntManager.map.keys.toList();
-
-            // 断开所有连接
-            for (var key in keys) {
-              await vntManager.remove(key);
-            }
-
-            if (mounted) {
-              setState(() => _selectedConfig = null);
-            }
-
-            // 更新 Android 磁贴和小组件
-            if (Platform.isAndroid) {
-              VntAppCall.updateWidgetAndTile(false);
-            }
-
-            // 更新系统托盘
-            await SystemTrayManager().updateMenu();
-            await SystemTrayManager().updateTooltip();
-          },
-          onConnect: () async {
-            // 尝试连接默认配置
-            debugPrint('Dashboard onConnect called');
-            final dataPersistence = DataPersistence();
-            final defaultKey = await dataPersistence.loadDefaultKey();
-            debugPrint('Default key: $defaultKey');
-            if (defaultKey != null && defaultKey.isNotEmpty) {
-              final configs = await dataPersistence.loadData();
-              final config =
-                  configs.where((c) => c.itemKey == defaultKey).firstOrNull;
-              debugPrint('Found config: ${config?.configName}');
-              if (config != null) {
-                // 直接连接，不跳转页面
-                debugPrint(
-                    'Connecting to default config: ${config.configName}');
-                _connectToConfigDirectly(config);
-                return;
-              }
-            }
-            // 没有默认配置，跳转到配置页面
-            debugPrint('No default config found, navigating to config page');
-            setState(() => _selectedIndex = _configIndex);
-          },
-        ),
+        _buildDashboard(),
         // 1: 链接状态
         LinkStatusPage(
           selectedConfig: _selectedConfig,
@@ -1626,6 +1622,9 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
           },
           onImportCallback: (callback) {
             _importSingleConfig = callback;
+          },
+          onExportCallback: (callback) {
+            _exportSingleConfig = callback;
           },
           onDataChanged: () {
             // 当配置数据改变时，刷新设置页面

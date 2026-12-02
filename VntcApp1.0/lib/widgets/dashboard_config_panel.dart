@@ -1,11 +1,18 @@
 import 'dart:collection';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:vnt_app/network_config.dart';
 import 'package:vnt_app/theme/app_theme.dart';
 import 'package:vnt_app/theme/app_theme_tokens.dart';
 import 'package:vnt_app/utils/responsive_utils.dart';
+import 'package:vnt_app/utils/toast_utils.dart';
 import 'package:vnt_app/vnt/vnt_manager.dart';
+import 'package:vnt_app/widgets/mobile_route_badge.dart';
+
+import 'package:vnt_app/widgets/mobile_a_surface.dart';
+
+part 'mobile_group_management.dart';
 
 @immutable
 class DashboardConfigActionResult {
@@ -84,6 +91,9 @@ class DashboardConfigPanel extends StatefulWidget {
   final Future<void> Function(List<NetworkConfig> configs) onReorder;
   final bool Function(NetworkConfig config)? isConnected;
   final VntManager? manager;
+  final bool mobileLayout;
+  final bool mobileGroupsAnchored;
+  final Future<void> Function(NetworkConfig config)? onExport;
 
   const DashboardConfigPanel({
     super.key,
@@ -95,6 +105,9 @@ class DashboardConfigPanel extends StatefulWidget {
     required this.onReorder,
     this.isConnected,
     this.manager,
+    this.mobileLayout = false,
+    this.mobileGroupsAnchored = false,
+    this.onExport,
   });
 
   @override
@@ -229,6 +242,7 @@ class _DashboardConfigPanelState extends State<DashboardConfigPanel> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.mobileLayout) return _buildMobileGroups();
     final tokens = context.themeTokens;
     final orderError = _actionResults['__order__'];
 
@@ -322,7 +336,7 @@ class _DashboardConfigPanelState extends State<DashboardConfigPanel> {
                   ),
                 ),
                 child: Text(
-                  'Android / iOS 受系统单 VPN 通道限制，一次只能连接一个配置。',
+                  '当前连接模式一次只能连接一个配置。',
                   style: TextStyle(
                     color: tokens.textPrimary,
                     fontSize: context.fontSmall,

@@ -77,6 +77,7 @@ impl NetworkManager {
         config.wireguard_p2p = wireguard_p2p_prepared
             .as_ref()
             .map(crate::wireguard_p2p::PreparedWireGuardP2p::registration);
+        app_state.set_config(config.clone());
         let (server_manager_list, tunnel_to_server, server_rpc) =
             create_server_tunnel(app_state.clone(), &config, packet_crypto.clone());
         let device_io_manager = DeviceIOManager::new(task_group.clone());
@@ -219,7 +220,6 @@ impl NetworkManager {
             wireguard_p2p,
         });
 
-        app_state.set_config(config.clone());
         Ok(Self {
             config,
             app_state,

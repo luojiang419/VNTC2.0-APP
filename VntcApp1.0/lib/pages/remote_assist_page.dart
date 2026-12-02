@@ -1,11 +1,18 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:vnt_app/remote_assist/android_web_assist.dart';
 import 'package:vnt_app/remote_assist/remote_assist_constants.dart';
 import 'package:vnt_app/remote_assist/remote_assist_manager.dart';
 import 'package:vnt_app/remote_assist/remote_assist_models.dart';
 import 'package:vnt_app/theme/app_theme.dart';
+import 'package:vnt_app/theme/app_theme_tokens.dart';
 import 'package:vnt_app/utils/responsive_utils.dart';
 import 'package:vnt_app/utils/toast_utils.dart';
+import 'package:vnt_app/widgets/mobile_route_badge.dart';
+import 'package:vnt_app/widgets/mobile_a_surface.dart';
+import 'package:vnt_app/widgets/mobile_a_options.dart';
 
 int remotePeerColumnCount({
   required double width,
@@ -55,25 +62,32 @@ class RemotePeerConnectRequest {
   const RemotePeerConnectRequest({
     required this.password,
     required this.rememberPassword,
+    this.viaRequest = false,
   });
 
   final String password;
   final bool rememberPassword;
+  final bool viaRequest;
 }
 
 class RemoteAssistPage extends StatefulWidget {
   const RemoteAssistPage({
     super.key,
     this.compactMode = false,
+    this.mobileModeChanged,
   });
 
   final bool compactMode;
+  final ValueChanged<bool>? mobileModeChanged;
 
   @override
   State<RemoteAssistPage> createState() => _RemoteAssistPageState();
 }
 
 class _RemoteAssistPageState extends State<RemoteAssistPage> {
+  bool get _mobile =>
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
   final RemoteAssistManager _manager = RemoteAssistManager.instance;
   bool _hasAccessPassword = false;
 
@@ -146,119 +160,134 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
     var rememberPassword = savedPassword.isNotEmpty;
     var hasSavedPassword = savedPassword.isNotEmpty;
     try {
-      final request = await showDialog<RemotePeerConnectRequest?>(
-        context: context,
-        builder: (dialogContext) => StatefulBuilder(
-          builder: (context, setDialogState) => AlertDialog(
-            title: Text('连接 ${peer.displayName}'),
-            content: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: context.dialogMaxWidth),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    peer.virtualIp,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  SizedBox(height: context.spacingMedium),
-                  TextField(
-                    controller: controller,
-                    autofocus: true,
-                    obscureText: obscurePassword,
-                    onSubmitted: (value) => Navigator.of(dialogContext).pop(
-                      RemotePeerConnectRequest(
-                        password: value,
-                        rememberPassword: rememberPassword,
-                      ),
-                    ),
-                    decoration: InputDecoration(
-                      labelText: '访问密码',
-                      hintText: '未设置密码时可留空',
-                      prefixIcon: const Icon(Icons.lock_outline),
-                      suffixIcon: IconButton(
-                        tooltip: obscurePassword ? '显示密码' : '隐藏密码',
-                        onPressed: () => setDialogState(
-                          () => obscurePassword = !obscurePassword,
+      final request = _mobile
+          ? await _openMobilePeerSheet(
+              peer, controller, savedPassword.isNotEmpty)
+          : await showDialog<RemotePeerConnectRequest?>(
+              context: context,
+              builder: (dialogContext) => StatefulBuilder(
+                builder: (context, setDialogState) => AlertDialog(
+                  scrollable: _mobile,
+                  title: Text('连接 ${peer.displayName}'),
+                  content: ConstrainedBox(
+                    constraints:
+                        BoxConstraints(maxWidth: context.dialogMaxWidth),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          peer.virtualIp,
+                          style: TextStyle(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
                         ),
-                        icon: Icon(
-                          obscurePassword
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
+                        SizedBox(height: context.spacingMedium),
+                        TextField(
+                          controller: controller,
+                          autofocus: !_mobile,
+                          obscureText: obscurePassword,
+                          onSubmitted: (value) =>
+                              Navigator.of(dialogContext).pop(
+                            RemotePeerConnectRequest(
+                              password: value,
+                              rememberPassword: rememberPassword,
+                            ),
+                          ),
+                          decoration: InputDecoration(
+                            labelText: '访问密码',
+                            hintText: '未设置密码时可留空',
+                            prefixIcon: const Icon(Icons.lock_outline),
+                            suffixIcon: IconButton(
+                              tooltip: obscurePassword ? '显示密码' : '隐藏密码',
+                              onPressed: () => setDialogState(
+                                () => obscurePassword = !obscurePassword,
+                              ),
+                              icon: Icon(
+                                obscurePassword
+                                    ? Icons.visibility_outlined
+                                    : Icons.visibility_off_outlined,
+                              ),
+                            ),
+                          ),
+                        ),
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          value: rememberPassword,
+                          onChanged: (value) => setDialogState(
+                            () => rememberPassword = value ?? false,
+                          ),
+                          title: const Text('记住此设备密码'),
+                          subtitle: Text(
+                            hasSavedPassword
+                                ? '已保存密码，可直接修改后连接'
+                                : '密码将保存在系统安全凭据存储中',
+                          ),
+                          controlAffinity: ListTileControlAffinity.leading,
+                        ),
+                        if (hasSavedPassword)
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton.icon(
+                              onPressed: () async {
+                                try {
+                                  await _manager
+                                      .deleteSavedPeerPassword(peer.key);
+                                  if (!dialogContext.mounted) {
+                                    return;
+                                  }
+                                  controller.clear();
+                                  setDialogState(() {
+                                    hasSavedPassword = false;
+                                    rememberPassword = false;
+                                  });
+                                } catch (error) {
+                                  if (mounted) {
+                                    showTopToast(
+                                      context,
+                                      '删除已保存密码失败: $error',
+                                      isSuccess: false,
+                                    );
+                                  }
+                                }
+                              },
+                              icon: const Icon(Icons.delete_outline),
+                              label: const Text('删除已保存密码'),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(dialogContext).pop(),
+                      child: const Text('取消'),
+                    ),
+                    FilledButton.icon(
+                      onPressed: () => Navigator.of(dialogContext).pop(
+                        RemotePeerConnectRequest(
+                          password: controller.text,
+                          rememberPassword: rememberPassword,
                         ),
                       ),
+                      style:
+                          remoteAssistConnectButtonStyle(defaultTargetPlatform),
+                      icon: const Icon(Icons.link),
+                      label: const Text('连接'),
                     ),
-                  ),
-                  CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    value: rememberPassword,
-                    onChanged: (value) => setDialogState(
-                      () => rememberPassword = value ?? false,
-                    ),
-                    title: const Text('记住此设备密码'),
-                    subtitle: Text(
-                      hasSavedPassword ? '已保存密码，可直接修改后连接' : '密码将保存在系统安全凭据存储中',
-                    ),
-                    controlAffinity: ListTileControlAffinity.leading,
-                  ),
-                  if (hasSavedPassword)
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: () async {
-                          try {
-                            await _manager.deleteSavedPeerPassword(peer.key);
-                            if (!dialogContext.mounted) {
-                              return;
-                            }
-                            controller.clear();
-                            setDialogState(() {
-                              hasSavedPassword = false;
-                              rememberPassword = false;
-                            });
-                          } catch (error) {
-                            if (mounted) {
-                              showTopToast(
-                                context,
-                                '删除已保存密码失败: $error',
-                                isSuccess: false,
-                              );
-                            }
-                          }
-                        },
-                        icon: const Icon(Icons.delete_outline),
-                        label: const Text('删除已保存密码'),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              FilledButton.icon(
-                onPressed: () => Navigator.of(dialogContext).pop(
-                  RemotePeerConnectRequest(
-                    password: controller.text,
-                    rememberPassword: rememberPassword,
-                  ),
+                  ],
                 ),
-                style: remoteAssistConnectButtonStyle(defaultTargetPlatform),
-                icon: const Icon(Icons.link),
-                label: const Text('连接'),
               ),
-            ],
-          ),
-        ),
-      );
+            );
       if (request == null || !mounted) {
         return;
       }
 
+      if (request.viaRequest) {
+        await _launchRemoteAssistForPeer(peer, '');
+        return;
+      }
       try {
         if (request.rememberPassword && request.password.isNotEmpty) {
           await _manager.savePeerPassword(peer.key, request.password);
@@ -276,6 +305,84 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
     } finally {
       controller.dispose();
     }
+  }
+
+  Future<RemotePeerConnectRequest?> _openMobilePeerSheet(
+      RemoteAssistPeer peer, TextEditingController controller, bool saved) {
+    var remember = saved;
+    var showSaved = saved;
+    final form = GlobalKey<FormState>();
+    return showMobileASheet<RemotePeerConnectRequest>(
+      context,
+      builder: (sheetContext) => StatefulBuilder(
+          builder: (context, update) => MobileASheet(
+                title: peer.displayName,
+                footer: Row(children: [
+                  Expanded(
+                      child: OutlinedButton(
+                          onPressed: () => Navigator.pop(
+                              sheetContext,
+                              const RemotePeerConnectRequest(
+                                  password: '',
+                                  rememberPassword: false,
+                                  viaRequest: true)),
+                          child: const Text('请求协助'))),
+                  const SizedBox(width: 8),
+                  Expanded(
+                      child: FilledButton(
+                          onPressed: () {
+                            if (form.currentState!.validate()) {
+                              Navigator.pop(
+                                  sheetContext,
+                                  RemotePeerConnectRequest(
+                                      password: controller.text,
+                                      rememberPassword: remember));
+                            }
+                          },
+                          child: const Text('使用密码连接'))),
+                ]),
+                child: SingleChildScrollView(
+                    child: Form(
+                        key: form,
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  title: const Text('所属组网'),
+                                  subtitle: Text(peer.networkName),
+                                  trailing: Text(peer.virtualIp)),
+                              TextFormField(
+                                  controller: controller,
+                                  obscureText: true,
+                                  decoration: const InputDecoration(
+                                      labelText: '协助密码', hintText: '输入对方的协助密码'),
+                                  validator: (value) =>
+                                      value == null || value.isEmpty
+                                          ? '请输入协助密码'
+                                          : null),
+                              CheckboxListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  value: remember,
+                                  title: const Text('记住此设备密码'),
+                                  onChanged: (value) =>
+                                      update(() => remember = value ?? false)),
+                              if (showSaved)
+                                TextButton(
+                                    onPressed: () async {
+                                      await _manager
+                                          .deleteSavedPeerPassword(peer.key);
+                                      if (!sheetContext.mounted) return;
+                                      controller.clear();
+                                      update(() {
+                                        showSaved = false;
+                                        remember = false;
+                                      });
+                                    },
+                                    child: const Text('删除已保存密码')),
+                            ]))),
+              )),
+    );
   }
 
   Future<void> _showAccessPasswordDialog() async {
@@ -418,6 +525,7 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
                 .toList(growable: false);
             final useAndroidLayout = health.isAndroid ||
                 defaultTargetPlatform == TargetPlatform.android;
+            if (_mobile) return _buildMobilePage(health, peers);
             return RefreshIndicator(
               onRefresh: () => _manager.refresh(),
               child: ListView(
@@ -459,6 +567,271 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
           },
         ),
       ),
+    );
+  }
+
+  Widget _buildMobilePage(
+      RemoteAssistHealthStatus health, List<RemoteAssistPeer> peers) {
+    final tokens = context.themeTokens;
+    return RefreshIndicator(
+      onRefresh: () => _manager.refresh(),
+      child: ListView(
+        key: const ValueKey('mobile-remote-assist'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+        children: [
+          MobileAHeader(
+              title: '远程协助',
+              icon: Icons.desktop_windows_outlined,
+              options: widget.mobileModeChanged == null
+                  ? null
+                  : MobileAOptions(
+                      professional: !widget.compactMode,
+                      onModeChanged: widget.mobileModeChanged!,
+                      onControlledSettings:
+                          health.isAndroid && health.supportsControlledRole
+                              ? _openMobileControlled
+                              : null,
+                    )),
+          const SizedBox(height: 8),
+          if (peers.isEmpty)
+            Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  '连接组网后可查看在线设备。',
+                  style: TextStyle(color: tokens.textSecondary),
+                ))
+          else
+            LayoutBuilder(builder: (context, bounds) {
+              final columns = (bounds.maxWidth / 290).floor().clamp(1, 4);
+              final width = (bounds.maxWidth - (columns - 1) * 8) / columns;
+              return Wrap(spacing: 8, runSpacing: 8, children: [
+                for (final peer in peers)
+                  SizedBox(
+                      width: width, child: _buildMobilePeerCard(health, peer)),
+              ]);
+            }),
+        ],
+      ),
+    );
+  }
+
+  void _openMobileControlled() {
+    showMobileASheet<void>(context,
+        builder: (_) => MobileASheet(
+              title: '本机受控设置',
+              child: AnimatedBuilder(
+                  animation: _manager,
+                  builder: (context, _) {
+                    final status = _manager.health;
+                    Widget permission(
+                            String name, bool granted, VoidCallback? action) =>
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(name),
+                          trailing: TextButton(
+                              onPressed: action,
+                              child: Text(granted ? '已授权' : '设置')),
+                        );
+                    return ListView(shrinkWrap: true, children: [
+                      if (status.localVirtualIps.isNotEmpty)
+                        Text('本机虚拟 IP  ${status.localVirtualIps.join('、')}'),
+                      permission(
+                          '通知权限',
+                          status.notificationPermissionGranted,
+                          () => _manager.requestPermission(RemoteAssistConstants
+                              .androidPermissionNotification)),
+                      permission(
+                          '屏幕录制',
+                          status.screenCapturePermissionGranted,
+                          () => _manager.requestPermission(RemoteAssistConstants
+                              .androidPermissionScreenCapture)),
+                      permission(
+                          '无障碍控制',
+                          status.accessibilitySettingEnabled,
+                          status.accessibilitySettingEnabled
+                              ? null
+                              : () => _manager.openSystemSettings(
+                                  RemoteAssistConstants
+                                      .androidSettingsAccessibility)),
+                      permission(
+                          '悬浮窗',
+                          status.overlayPermissionGranted,
+                          () => _manager.openSystemSettings(
+                              RemoteAssistConstants.androidSettingsOverlay)),
+                      permission(
+                          '电池优化白名单',
+                          status.batteryOptimizationIgnored,
+                          () => _manager.openSystemSettings(
+                              RemoteAssistConstants
+                                  .androidSettingsBatteryOptimization)),
+                      for (final issue in status.issues) Text(issue),
+                      _webInviteControls(status),
+                      FilledButton(
+                          onPressed: status.controlledServiceRunning ||
+                                  status.canStartControlledService
+                              ? _toggleControlledService
+                              : null,
+                          child: Text(status.controlledServiceRunning
+                              ? '停止受控服务'
+                              : '启动受控服务')),
+                    ]);
+                  }),
+            ));
+  }
+
+  Widget _webInviteControls(RemoteAssistHealthStatus status) {
+    return ValueListenableBuilder<AndroidWebAssist?>(
+      valueListenable: AndroidWebAssist.current,
+      builder: (context, session, _) {
+        if (session != null) {
+          return ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('网页协助邀请'),
+            subtitle: const Text('同一 VNT 网络的浏览器可凭链接控制本机，有效期 10 分钟。'),
+            trailing: Wrap(children: [
+              IconButton(
+                tooltip: '查看邀请二维码',
+                icon: const Icon(Icons.qr_code),
+                onPressed: () => _showWebInvite(context, session),
+              ),
+              IconButton(
+                  tooltip: '结束网页协助',
+                  icon: const Icon(Icons.stop_circle_outlined),
+                  onPressed: session.end),
+            ]),
+          );
+        }
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text('网页协助'),
+              subtitle:
+                  Text('连接可信 VNT 网络并启动受控服务后，可邀请 iPhone、安卓或电脑浏览器查看和操作本机。')),
+          for (final address in status.localVirtualIps)
+            OutlinedButton.icon(
+              icon: const Icon(Icons.link),
+              label: Text(status.localVirtualIps.length > 1
+                  ? '生成邀请 · $address'
+                  : '生成网页协助邀请'),
+              onPressed: status.screenCapturePermissionGranted &&
+                      status.accessibilityPermissionGranted
+                  ? () async {
+                      try {
+                        await AndroidWebAssist.open(address);
+                      } catch (error) {
+                        if (context.mounted) {
+                          showTopToast(context, '创建网页邀请失败：$error',
+                              isSuccess: false);
+                        }
+                      }
+                    }
+                  : null,
+            ),
+        ]);
+      },
+    );
+  }
+
+  Future<void> _showWebInvite(BuildContext context, AndroidWebAssist session) {
+    final url = session.invite.toString();
+    return showDialog<void>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('扫码打开网页协助'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            SizedBox.square(
+              dimension: 192,
+              child: QrImageView(data: url, backgroundColor: Colors.white),
+            ),
+            const SizedBox(height: 12),
+            SelectableText(url),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog), child: const Text('关闭')),
+          FilledButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: url));
+                if (dialog.mounted) Navigator.pop(dialog);
+                if (context.mounted) showTopToast(context, '已复制网页协助邀请');
+              },
+              child: const Text('复制链接')),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMobilePeerCard(
+      RemoteAssistHealthStatus health, RemoteAssistPeer peer) {
+    final tokens = context.themeTokens;
+    final accent = Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF9BE0CF)
+        : const Color(0xFF09655D);
+    final canConnect = health.canLaunch &&
+        !peer.isLinux &&
+        (!peer.hasRemoteAssistState || peer.remoteHostReady);
+    return Material(
+      color: tokens.surface,
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(15),
+          side: BorderSide(color: tokens.outline)),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+          onTap: canConnect ? () => _showPeerConnectDialog(peer) : null,
+          child: Column(children: [
+            Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(children: [
+                  Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                          color: accent.withValues(alpha: .13),
+                          borderRadius: BorderRadius.circular(10)),
+                      child: Icon(Icons.desktop_windows_outlined,
+                          color: accent, size: 20)),
+                  const SizedBox(width: 9),
+                  Expanded(
+                      child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                        Text(peer.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w800)),
+                        Text('${peer.networkName} · ${peer.virtualIp}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 11, color: tokens.textSecondary)),
+                      ])),
+                  if (canConnect) ...[
+                    Text('连接',
+                        style: TextStyle(
+                            color: accent, fontWeight: FontWeight.w700)),
+                    Icon(Icons.chevron_right, color: accent, size: 16)
+                  ] else
+                    const Text('不可协助', style: TextStyle(fontSize: 11)),
+                ])),
+            Divider(height: 1, color: tokens.outline),
+            Container(
+                color: tokens.canvas,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                child: Row(children: [
+                  Icon(Icons.show_chart, size: 15, color: tokens.textSecondary),
+                  const SizedBox(width: 5),
+                  Expanded(
+                      child: Text('延迟 ${mobileRouteLatency(peer.route)}',
+                          style: TextStyle(
+                              fontSize: 11, color: tokens.textSecondary))),
+                  MobileRouteBadge(peer.route, detailed: true),
+                ])),
+          ])),
     );
   }
 
@@ -753,10 +1126,12 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
             isDark,
             title: '无障碍控制',
             granted: health.accessibilitySettingEnabled,
-            actionLabel: '设置',
-            onTap: () => _manager.openSystemSettings(
-              RemoteAssistConstants.androidSettingsAccessibility,
-            ),
+            actionLabel: health.accessibilitySettingEnabled ? '已授权' : '设置',
+            onTap: health.accessibilitySettingEnabled
+                ? null
+                : () => _manager.openSystemSettings(
+                      RemoteAssistConstants.androidSettingsAccessibility,
+                    ),
           ),
           _buildPermissionTile(
             isDark,
@@ -937,7 +1312,7 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
     required String title,
     required bool granted,
     required String actionLabel,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
   }) {
     return Padding(
       padding: EdgeInsets.only(bottom: context.spacingSmall),

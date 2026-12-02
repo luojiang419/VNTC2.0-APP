@@ -49,6 +49,7 @@ class ServerModel with ChangeNotifier {
   final List<Client> _clients = [];
 
   Timer? cmHiddenTimer;
+  bool Function(Client)? androidLoginPrompt;
 
   final _wakelockKey = UniqueKey();
 
@@ -581,7 +582,11 @@ class ServerModel with ChangeNotifier {
       }
       scrollToBottom();
       notifyListeners();
-      if (isAndroid && !client.authorized) showLoginDialog(client);
+      if (isAndroid &&
+          !client.authorized &&
+          androidLoginPrompt?.call(client) != true) {
+        showLoginDialog(client);
+      }
       if (isAndroid) androidUpdatekeepScreenOn();
     } catch (e) {
       debugPrint("Failed to call loginRequest,error:$e");
@@ -697,7 +702,10 @@ class ServerModel with ChangeNotifier {
   void sendLoginResponse(Client client, bool res) async {
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
-      if (!client.isFileTransfer && !client.isTerminal) {
+      if (!client.isFileTransfer &&
+          !client.isTerminal &&
+          !client.isViewCamera &&
+          client.portForward.isEmpty) {
         parent.target?.invokeMethod("start_capture");
       }
       parent.target?.invokeMethod("cancel_notification", client.id);

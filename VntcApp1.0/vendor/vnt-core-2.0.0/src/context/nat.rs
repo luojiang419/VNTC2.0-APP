@@ -1,3 +1,5 @@
+use crate::protocol::client_message::PunchInfo;
+use crate::tunnel_core::p2p::transport::adaptive_punch::AdaptivePunch;
 use parking_lot::RwLock;
 use rust_p2p_core::nat::NatInfo;
 use rust_p2p_core::route::Index;
@@ -9,8 +11,23 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct MyNatInfo {
     nat_info: Arc<RwLock<Option<NatInfo>>>,
+    adaptive_punch: Arc<RwLock<Option<Arc<AdaptivePunch>>>>,
 }
 impl MyNatInfo {
+    pub(crate) fn set_adaptive_punch(&self, punch: AdaptivePunch) {
+        *self.adaptive_punch.write() = Some(Arc::new(punch));
+    }
+
+    pub(crate) fn adaptive_punch(&self) -> Option<Arc<AdaptivePunch>> {
+        self.adaptive_punch.read().clone()
+    }
+
+    pub(crate) async fn prepare_punch(&self, peer: Ipv4Addr, info: &mut PunchInfo) {
+        if let Some(punch) = self.adaptive_punch() {
+            punch.prepare(peer, info).await;
+        }
+    }
+
     pub fn get(&self) -> Option<NatInfo> {
         self.nat_info.read().clone()
     }

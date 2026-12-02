@@ -23,7 +23,7 @@ extension WindowCloseBehaviorX on WindowCloseBehavior {
       case WindowCloseBehavior.minimizeToTray:
         return '最小化到托盘';
       case WindowCloseBehavior.exitApp:
-        return '关闭程序';
+        return '退出软件';
     }
   }
 
@@ -34,7 +34,7 @@ extension WindowCloseBehaviorX on WindowCloseBehavior {
       case WindowCloseBehavior.minimizeToTray:
         return '点击关闭按钮时隐藏到系统托盘';
       case WindowCloseBehavior.exitApp:
-        return '点击关闭按钮时直接退出应用';
+        return '点击关闭按钮时直接退出软件';
     }
   }
 }

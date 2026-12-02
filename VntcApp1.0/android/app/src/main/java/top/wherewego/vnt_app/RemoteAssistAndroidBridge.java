@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat;
 import java.io.File;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipFile;
 
@@ -42,6 +43,28 @@ public class RemoteAssistAndroidBridge {
             switch (call.method) {
                 case "getStatus":
                     result.success(buildStatus());
+                    return;
+                case "beginWebCapture":
+                    result.success(com.carriez.flutter_hbb.MainService.webHost().beginWebCapture());
+                    return;
+                case "activateWebCapture":
+                    com.carriez.flutter_hbb.MainService.webHost().activateWebCapture(call.argument("id"));
+                    result.success(null);
+                    return;
+                case "webFrame":
+                    result.success(com.carriez.flutter_hbb.MainService.webHost().webFrame(call.argument("id")));
+                    return;
+                case "webGesture":
+                    List<Double> points = call.argument("points");
+                    Number duration = call.argument("duration");
+                    result.success(com.carriez.flutter_hbb.MainService.webHost().webGesture(
+                            call.argument("id"), points, duration.longValue()));
+                    return;
+                case "endWebCapture":
+                    if (com.carriez.flutter_hbb.MainService.Companion.isReady()) {
+                        com.carriez.flutter_hbb.MainService.webHost().endWebCapture(call.argument("id"));
+                    }
+                    result.success(null);
                     return;
                 case "refreshState":
                     activity.refreshRustdeskServiceState();
@@ -250,11 +273,13 @@ public class RemoteAssistAndroidBridge {
         if (TextUtils.isEmpty(enabledServices)) {
             return false;
         }
-        String expectedService = new ComponentName(
-                activity,
-                com.carriez.flutter_hbb.InputService.class
-        ).flattenToString();
-        return enabledServices.contains(expectedService);
+        ComponentName input = new ComponentName(activity, com.carriez.flutter_hbb.InputService.class);
+        for (String service : enabledServices.split(":")) {
+            if (input.equals(ComponentName.unflattenFromString(service))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String readString(Object value) {

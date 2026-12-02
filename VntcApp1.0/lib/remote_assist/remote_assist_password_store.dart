@@ -15,6 +15,8 @@ class FlutterRemoteAssistSecretStorage implements RemoteAssistSecretStorage {
   const FlutterRemoteAssistSecretStorage({
     FlutterSecureStorage storage = const FlutterSecureStorage(
       aOptions: AndroidOptions(encryptedSharedPreferences: true),
+      // macOS 独立分发不依赖开发者签名的钥匙串共享权限。
+      mOptions: MacOsOptions(useDataProtectionKeyChain: false),
     ),
   }) : _storage = storage;
 

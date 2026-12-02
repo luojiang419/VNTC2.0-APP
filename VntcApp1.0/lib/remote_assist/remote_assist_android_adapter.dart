@@ -1,3 +1,4 @@
+import 'android_web_assist.dart';
 import 'controller_mobile/embedded_remote_assist_launcher.dart';
 import 'remote_assist_android_bridge.dart';
 import 'remote_assist_constants.dart';
@@ -53,6 +54,12 @@ class RemoteAssistAndroidAdapter extends RemoteAssistPlatformAdapter {
   }) async {
     final status = await _bridge.getStatus();
     final issues = <String>[];
+    final web = AndroidWebAssist.current.value;
+    if (web != null &&
+        (!status.screenCapturePermissionGranted ||
+            !localVirtualIps.contains(web.address))) {
+      await web.end();
+    }
 
     if (!vntConnected) {
       issues.add('当前未连接任何虚拟网络');
@@ -66,6 +73,8 @@ class RemoteAssistAndroidAdapter extends RemoteAssistPlatformAdapter {
     if (!status.screenCapturePermissionGranted) {
       if (status.screenCaptureRequestPending) {
         issues.add('正在等待用户确认屏幕录制授权');
+      } else if (status.screenCaptureState == 'stopped') {
+        issues.add('屏幕共享已结束。请在本机解锁后重新授权屏幕录制。');
       } else if (status.screenCaptureError.isNotEmpty) {
         issues.add('屏幕录制不可用：${status.screenCaptureError}');
       } else {
@@ -75,14 +84,14 @@ class RemoteAssistAndroidAdapter extends RemoteAssistPlatformAdapter {
     if (!status.accessibilityPermissionGranted) {
       issues.add(
         status.accessibilitySettingEnabled
-            ? '无障碍控制服务已在系统设置中开启，但服务尚未连接，请重启该服务后重新连接'
-            : '未开启无障碍控制服务，远程输入无法作用到本机',
+            ? '无障碍已开启，正在等待 Android 连接输入服务'
+            : '请在系统无障碍设置中开启「VNTC APP2.0 远程协助输入服务」',
       );
     }
     if (status.inputDispatchState == 'failed') {
       issues.add(
         status.inputDispatchError.isEmpty
-            ? '最近一次远程输入被系统拒绝，请重新连接无障碍服务'
+            ? '最近一次远程输入被系统拒绝'
             : '最近一次远程输入失败：${status.inputDispatchError}',
       );
     }
@@ -184,6 +193,7 @@ class RemoteAssistAndroidAdapter extends RemoteAssistPlatformAdapter {
 
   @override
   Future<void> stopControlledService() async {
+    await AndroidWebAssist.current.value?.end();
     await _runtime.stopControlledService();
   }
 }

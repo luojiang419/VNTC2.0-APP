@@ -265,6 +265,11 @@ class InputService : AccessibilityService() {
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
+    fun webGesture(path: Path, duration: Long): Boolean = dispatchGestureTracked(
+        GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, duration)).build()
+    )
+
+    @RequiresApi(Build.VERSION_CODES.N)
     private fun dispatchGestureTracked(gesture: GestureDescription): Boolean {
         markGesturePending()
         return try {

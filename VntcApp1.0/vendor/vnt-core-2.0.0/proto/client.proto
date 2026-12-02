@@ -59,4 +59,11 @@ message NatInfo {
 
 message PunchInfo{
   NatInfo nat_info = 1;
+  // Optional UDP endpoint for the first direct connectivity checks.
+  PunchEndpoint predicted_udp_endpoint = 2;
+}
+
+message PunchEndpoint {
+  fixed32 ipv4 = 1;
+  uint32 port = 2;
 }

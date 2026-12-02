@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'vnt_connection.dart';
 import 'vnt_service_connection.dart';
+import 'ios_vnt_connection.dart';
+import 'macos_vnt_connection.dart';
 export 'vnt_connection.dart';
 import 'dart:collection';
 import 'dart:io';
@@ -16,129 +18,20 @@ import 'package:vnt_app/utils/ip_utils.dart';
 import 'package:vnt_app/data_persistence.dart';
 import 'package:vnt_app/services/vnt_service_client.dart';
 
-/// macOS 权限管理器
-class MacOSPrivilegeManager {
-  /// 检查当前进程是否有 root 权限
-  static Future<bool> hasRootPrivilege() async {
-    if (!Platform.isMacOS) return true;
-
-    try {
-      // 尝试执行一个需要 root 权限���命令来检测
-      final result = await Process.run('id', ['-u']);
-      final uid = int.tryParse(result.stdout.toString().trim()) ?? -1;
-      return uid == 0; // uid 0 表示 root
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// 使用 osascript 以管理员权限重新启动 app
-  /// [showPrompt] 是否显示友好的提示信息
-  static Future<bool> restartWithPrivilege({bool showPrompt = false}) async {
-    if (!Platform.isMacOS) return false;
-
-    try {
-      // 获取当前 app 的路径
-      final executablePath = Platform.resolvedExecutable;
-      // 获取 .app bundle 的路径
-      // 例如：/Applications/vnt_app.app/Contents/MacOS/vnt_app
-      // 需要提取到：/Applications/vnt_app.app
-      final appBundlePath = _getAppBundlePath(executablePath);
-
-      if (appBundlePath == null) {
-        return false;
-      }
-
-      // 构建 AppleScript 脚本
-      // 如果需要显示提示，添加友好的提示信息
-      String script;
-      if (showPrompt) {
-        script = '''
-tell application "System Events"
-    display dialog "VNT 需要管理员权限来创建虚拟网络设备。\\n\\n授权后将自动重启应用。" buttons {"取消", "授权"} default button "授权" with icon caution
-    if button returned of result is "授权" then
-        do shell script "\\"$executablePath\\" > /dev/null 2>&1 &" with administrator privileges
-    end if
-end tell
-''';
-      } else {
-        // 直接请求权限，不显示额外提示
-        script =
-            'do shell script "\\"$executablePath\\" > /dev/null 2>&1 &" with administrator privileges';
-      }
-
-      final result = await Process.run('osascript', ['-e', script]);
-
-      if (result.exitCode == 0) {
-        // 延迟退出当前 app，给新 app 启动的时间
-        Future.delayed(const Duration(milliseconds: 500), () {
-          exit(0);
-        });
-        return true;
-      } else {
-        return false;
-      }
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// 从可执行文件路径提取 .app bundle 路径
-  static String? _getAppBundlePath(String executablePath) {
-    // 例如：/Applications/vnt_app.app/Contents/MacOS/vnt_app
-    // 需要提取：/Applications/vnt_app.app
-
-    final contentsIndex = executablePath.indexOf('/Contents/MacOS/');
-    if (contentsIndex == -1) {
-      return null;
-    }
-
-    return '${executablePath.substring(0, contentsIndex)}.app';
-  }
-
-  /// 启动时检查并请求权限（用于 app 启动时调用）
-  /// 返回 true 表示需要重启（已经开始重启流程）
-  /// 返回 false 表示不需要重启（已有权限或不是 macOS）
-  static Future<bool> checkAndRequestPrivilegeOnStartup() async {
-    if (!Platform.isMacOS) return false;
-
-    final hasPrivilege = await hasRootPrivilege();
-    if (hasPrivilege) {
-      return false;
-    }
-
-    // 启动时直接请求权限，不显示额外提示（系统会显示标准的密码框）
-    return await restartWithPrivilege(showPrompt: false);
-  }
-
-  /// 连接时检查权限（用于连接 VPN 时调用，作为兜底检查）
-  /// 返回 true 表示需要重启（已经开始重启流程）
-  /// 返回 false 表示不需要重启（已有权限或不是 macOS）
-  static Future<bool> checkAndRequestPrivilege() async {
-    if (!Platform.isMacOS) return false;
-
-    final hasPrivilege = await hasRootPrivilege();
-    if (hasPrivilege) {
-      debugPrint('✓ 已有管理员权限');
-      return false;
-    }
-
-    return await restartWithPrivilege(showPrompt: false);
-  }
-}
-
 final VntManager vntManager = VntManager();
 
 class VntBox extends VntConnection {
   final VntApi vntApi;
   final VntConfig vntConfig;
+  final int? _androidVpnId;
   @override
   final NetworkConfig networkConfig;
-  VntBox({
+  VntBox._({
     required this.vntApi,
     required this.vntConfig,
     required this.networkConfig,
-  });
+    int? androidVpnId,
+  }) : _androidVpnId = androidVpnId;
   static Future<VntBox> create(
     NetworkConfig config,
     SendPort uiCall, {
@@ -182,9 +75,14 @@ class VntBox extends VntConnection {
         allowWireGuard: config.allowWg,
         localDev: config.bridgeLocalIpv4,
         disableRelay: config.disableRelay);
+    int? androidVpnId;
+    Object? vpnError;
+    StackTrace? vpnErrorStack;
     var vntCall = VntApiCallback(successFn: () {
-      uiCall.send('success');
-      onConnectionChanged?.call();
+      if (!Platform.isAndroid || config.noTun) {
+        uiCall.send('success');
+        onConnectionChanged?.call();
+      }
     }, createTunFn: (info) {
       // uiCall.send(info);
     }, connectFn: (info) {
@@ -196,19 +94,25 @@ class VntBox extends VntConnection {
       // uiCall.send(info);
       return true;
     }, generateTunFn: (info) async {
-      //创建vpn
+      final id = VntAppCall.nextVpnId();
       try {
-        int fd = await VntAppCall.startVpn(info, vntConfig.mtu ?? 1400);
+        final fd = await VntAppCall.addVpnNetwork(
+          id,
+          config.configName,
+          info,
+          vntConfig.mtu ?? 1400,
+        );
+        androidVpnId = id;
         return fd;
-      } catch (e) {
-        debugPrint('创建vpn异常 $e');
-        onConnectionChanged?.call();
-        uiCall.send('stop');
+      } catch (error, stack) {
+        vpnError = error;
+        vpnErrorStack = stack;
         return 0;
       }
     }, peerClientListFn: (info) {
       // uiCall.send(info);
     }, errorFn: (info) {
+      if (vpnError != null) return;
       debugPrint('服务异常 类型 ${info.code.name} ${info.msg ?? ''}');
       uiCall.send(info);
       if (info.code != RustErrorType.warn) {
@@ -218,17 +122,31 @@ class VntBox extends VntConnection {
       uiCall.send('stop');
       onConnectionChanged?.call();
     });
-    var vntApi = await vntInit(vntConfig: vntConfig, call: vntCall);
-
-    return VntBox(vntApi: vntApi, vntConfig: vntConfig, networkConfig: config);
+    try {
+      final vntApi = await vntInit(vntConfig: vntConfig, call: vntCall);
+      return VntBox._(
+        vntApi: vntApi,
+        vntConfig: vntConfig,
+        networkConfig: config,
+        androidVpnId: androidVpnId,
+      );
+    } catch (_) {
+      if (androidVpnId case final id?) {
+        await VntAppCall.removeVpnNetwork(id);
+      }
+      if (vpnError case final error?) {
+        Error.throwWithStackTrace(error, vpnErrorStack!);
+      }
+      rethrow;
+    }
   }
 
   @override
   Future<void> close() async {
-    vntApi.stop();
-    if (Platform.isAndroid) {
-      await VntAppCall.stopVpn();
+    if (_androidVpnId case final id?) {
+      await VntAppCall.removeVpnNetwork(id);
     }
+    vntApi.stop();
   }
 
   @override
@@ -324,7 +242,7 @@ class VntBox extends VntConnection {
       vntApi.ipDownStreamTotal(ip: ip);
 }
 
-typedef VntBoxFactory = Future<VntBox> Function(
+typedef VntBoxFactory = Future<VntConnection> Function(
   NetworkConfig config,
   SendPort uiCall, {
   VoidCallback? onConnectionChanged,
@@ -368,16 +286,30 @@ class VntConnectionGate {
   }
 }
 
+Future<VntConnection> _createPlatformConnection(
+  NetworkConfig config,
+  SendPort uiCall, {
+  VoidCallback? onConnectionChanged,
+}) =>
+    Platform.isIOS
+        ? IosVntConnection.create(config, uiCall,
+            onConnectionChanged: onConnectionChanged)
+        : Platform.isMacOS
+            ? MacosVntConnection.create(config, uiCall,
+                onConnectionChanged: onConnectionChanged)
+            : VntBox.create(config, uiCall,
+                onConnectionChanged: onConnectionChanged);
+
 class VntManager {
   VntManager({VntBoxFactory? boxFactory, VntServiceClient? serviceClient})
-      : _boxFactory = boxFactory ?? VntBox.create,
+      : _boxFactory = boxFactory ?? _createPlatformConnection,
         _serviceClient = serviceClient ?? VntServiceClient();
 
   HashMap<String, VntConnection> map = HashMap();
   bool connecting = false;
   final VntBoxFactory _boxFactory;
-  final Map<String, Future<VntBox>> _pendingCreates =
-      <String, Future<VntBox>>{};
+  final Map<String, Future<VntConnection>> _pendingCreates =
+      <String, Future<VntConnection>>{};
   final VntConnectionGate _connectionGate = VntConnectionGate();
   // 记录主动断开连接的配置key，避免显示"服务已停止"提示
   final Set<String> _manualDisconnecting = {};
@@ -510,16 +442,16 @@ class VntManager {
     }
   }
 
-  Future<VntBox> create(NetworkConfig config, SendPort uiCall) {
+  Future<VntConnection> create(NetworkConfig config, SendPort uiCall) {
     if (_systemServiceModeActive) {
-      return Future<VntBox>.error(
+      return Future<VntConnection>.error(
         StateError('系统服务模式不允许创建第二套本地 VNT 连接'),
       );
     }
     var key = config.itemKey;
     final existing = get(key);
     if (existing != null) {
-      return Future.value(existing as VntBox);
+      return Future.value(existing);
     }
     final pending = _pendingCreates[key];
     if (pending != null) {
@@ -532,7 +464,7 @@ class VntManager {
           .where((entry) => entry.key != key && !entry.value.isClosed())
           .firstOrNull;
       if (activeEntry != null) {
-        return Future<VntBox>.error(
+        return Future<VntConnection>.error(
           StateError(
             '移动端仅支持一个 VPN 通道，请先断开“${activeEntry.value.networkConfig.configName}”',
           ),
@@ -542,14 +474,14 @@ class VntManager {
           .where((pendingKey) => pendingKey != key)
           .firstOrNull;
       if (pendingKey != null) {
-        return Future<VntBox>.error(
+        return Future<VntConnection>.error(
           StateError('移动端已有其他 VPN 配置正在连接，请稍后重试'),
         );
       }
     }
 
     _connectionGate.begin(key);
-    final completer = Completer<VntBox>();
+    final completer = Completer<VntConnection>();
     _pendingCreates[key] = completer.future;
     _refreshConnectingState();
 
@@ -562,7 +494,7 @@ class VntManager {
     return completer.future;
   }
 
-  Future<VntBox> _createAndTrack(
+  Future<VntConnection> _createAndTrack(
     String key,
     NetworkConfig config,
     SendPort uiCall,
@@ -570,7 +502,7 @@ class VntManager {
     try {
       final existing = get(key);
       if (existing != null) {
-        return existing as VntBox;
+        return existing;
       }
 
       final vntBox = await _createBox(config, uiCall);
@@ -582,11 +514,14 @@ class VntManager {
       final active = get(key);
       if (active != null) {
         await vntBox.close();
-        return active as VntBox;
+        return active;
       }
 
       map[key] = vntBox;
       _notifyConnectionsChanged();
+      if (Platform.isAndroid && vntBox is VntBox) {
+        uiCall.send('success');
+      }
       return vntBox;
     } catch (_) {
       _connectionGate.fail(key);
@@ -597,17 +532,8 @@ class VntManager {
     }
   }
 
-  Future<VntBox> _createBox(NetworkConfig config, SendPort uiCall) async {
-    // macOS 权限检查：如果没有权限，请求重新启动
-    if (Platform.isMacOS) {
-      final needsRestart =
-          await MacOSPrivilegeManager.checkAndRequestPrivilege();
-      if (needsRestart) {
-        // 已经开始重启流程，抛出异常通知 UI
-        throw Exception('需要管理员权限，app 正在重新启动...');
-      }
-    }
-
+  Future<VntConnection> _createBox(
+      NetworkConfig config, SendPort uiCall) async {
     return _boxFactory(
       config,
       uiCall,
@@ -641,9 +567,12 @@ class VntManager {
     if (hadPendingCreate) {
       _connectionGate.cancel(key);
     }
-    var vnt = map.remove(key);
+    final vnt = Platform.isAndroid ? map[key] : map.remove(key);
     if (vnt != null) {
       await vnt.close();
+      if (Platform.isAndroid && identical(map[key], vnt)) {
+        map.remove(key);
+      }
     }
     if (vnt != null || hadPendingCreate) {
       _notifyConnectionsChanged();
@@ -667,10 +596,21 @@ class VntManager {
     for (final key in _pendingCreates.keys.toList()) {
       _connectionGate.cancel(key);
     }
-    for (var element in map.entries) {
-      await element.value.close();
+    if (Platform.isAndroid) {
+      final connections = map.values.whereType<VntBox>().toList();
+      await VntAppCall.removeAllVpnNetworks();
+      for (final connection in connections) {
+        connection.vntApi.stop();
+        if (identical(map[connection.networkConfig.itemKey], connection)) {
+          map.remove(connection.networkConfig.itemKey);
+        }
+      }
+    } else {
+      for (final connection in map.values) {
+        await connection.close();
+      }
+      map.clear();
     }
-    map.clear();
     _notifyConnectionsChanged();
     // 更新磁贴和小组件状态
     if (Platform.isAndroid) {
@@ -732,15 +672,12 @@ class VntManager {
 
   @visibleForTesting
   static bool supportsMultipleForPlatform(TargetPlatform platform) {
-    return platform != TargetPlatform.android && platform != TargetPlatform.iOS;
+    return platform != TargetPlatform.iOS;
   }
 
   bool supportMultiple() {
     if (_systemServiceModeActive) {
       return false;
-    }
-    if (Platform.isAndroid) {
-      return supportsMultipleForPlatform(TargetPlatform.android);
     }
     if (Platform.isIOS) {
       return supportsMultipleForPlatform(TargetPlatform.iOS);
@@ -760,6 +697,10 @@ typedef StartCallback = Future<void> Function(String? configKey);
 
 class VntAppCall {
   static MethodChannel channel = const MethodChannel('top.wherewego.vnt/vpn');
+  static int _vpnId = 0;
+  static Future<bool?>? _vpnPermission;
+
+  static int nextVpnId() => ++_vpnId;
   static StartCallback startCall = (String? configKey) async {};
   static void setStartCall(StartCallback startCall) {
     VntAppCall.startCall = startCall;
@@ -793,42 +734,50 @@ class VntAppCall {
 
   /// 获取设备信息
   static Map<String, dynamic> _getDeviceInfo() {
-    var vntBox = vntManager.getOne();
-    if (vntBox == null) {
-      return {
-        'isConnected': false,
-        'configName': '',
-        'onlineCount': 0,
-        'offlineCount': 0,
-      };
-    }
-
-    var deviceList = vntBox.peerDeviceList();
-    int onlineCount = 0;
-    int offlineCount = 0;
-
-    for (var device in deviceList) {
-      if (vntManager._isDeviceOnline(device.status)) {
-        onlineCount++;
-      } else {
-        offlineCount++;
+    final connections =
+        vntManager.map.values.where((connection) => !connection.isClosed());
+    var onlineCount = 0;
+    var offlineCount = 0;
+    for (final connection in connections) {
+      for (final device in connection.peerDeviceList()) {
+        if (vntManager._isDeviceOnline(device.status)) {
+          onlineCount++;
+        } else {
+          offlineCount++;
+        }
       }
     }
 
-    var networkConfig = vntBox.getNetConfig();
-    String configName = networkConfig?.configName ?? '未知配置';
-
+    final count = connections.length;
     return {
-      'isConnected': true,
-      'configName': configName,
+      'isConnected': count > 0,
+      'configName': count > 1
+          ? '$count 个组网'
+          : connections.firstOrNull?.networkConfig.configName ?? '',
       'onlineCount': onlineCount,
       'offlineCount': offlineCount,
     };
   }
 
-  static Future<int> startVpn(RustDeviceConfig info, int mtu) async {
-    return await VntAppCall.channel
-        .invokeMethod('startVpn', rustDeviceConfigToMap(info, mtu));
+  static Future<int> addVpnNetwork(
+    int id,
+    String name,
+    RustDeviceConfig info,
+    int mtu,
+  ) async {
+    final permission = _vpnPermission ??=
+        channel.invokeMethod<bool>('prepareVpn').whenComplete(() {
+      _vpnPermission = null;
+    });
+    if (await permission != true) {
+      throw StateError('未授予 Android VPN 权限');
+    }
+    final fd = await channel.invokeMethod<int>('addVpnNetwork', {
+      'id': id,
+      'name': name,
+      ...rustDeviceConfigToMap(info, mtu),
+    });
+    return fd!;
   }
 
   static Future<void> moveTaskToBack() async {
@@ -843,8 +792,12 @@ class VntAppCall {
     return await VntAppCall.channel.invokeMethod('getTileConfigKey');
   }
 
-  static Future<void> stopVpn() async {
-    return await VntAppCall.channel.invokeMethod('stopVpn');
+  static Future<void> removeVpnNetwork(int id) {
+    return channel.invokeMethod<void>('removeVpnNetwork', id);
+  }
+
+  static Future<void> removeAllVpnNetworks() {
+    return channel.invokeMethod<void>('removeAllVpnNetworks');
   }
 
   static Future<bool> protectVpnSocketFd(int fd) async {
@@ -874,7 +827,6 @@ class VntAppCall {
     return {
       'virtualIp': deviceConfig.virtualIp,
       'virtualNetmask': deviceConfig.virtualNetmask,
-      'virtualGateway': deviceConfig.virtualGateway,
       'mtu': mtu,
       'externalRoute': deviceConfig.externalRoute.map((v) {
         return {

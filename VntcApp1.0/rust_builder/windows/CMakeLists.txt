@@ -13,12 +13,19 @@ set(RUST_RELEASE_DIR "${RUST_MANIFEST_DIR}/target/release")
 set(RUST_OUTPUT_DLL "${CMAKE_CURRENT_BINARY_DIR}/Release/rust_lib_vnt_app.dll")
 set(RUST_SERVICE_EXE "${RUST_RELEASE_DIR}/vnt_service.exe")
 
-file(GLOB_RECURSE RUST_SOURCE_FILES
+set(RUST_VENDOR_DIR "${RUST_MANIFEST_DIR}/../vendor")
+file(GLOB_RECURSE RUST_SOURCE_FILES CONFIGURE_DEPENDS
   "${RUST_MANIFEST_DIR}/src/*.rs"
   "${RUST_MANIFEST_DIR}/Cargo.toml"
   "${RUST_MANIFEST_DIR}/Cargo.lock"
   "${RUST_MANIFEST_DIR}/build.rs"
-  "${RUST_MANIFEST_DIR}/vendor/tun-rs-2.5.7/*"
+  "${RUST_VENDOR_DIR}/vnt-core-2.0.0/src/*.rs"
+  "${RUST_VENDOR_DIR}/vnt-core-2.0.0/proto/*.proto"
+  "${RUST_VENDOR_DIR}/vnt-core-2.0.0/Cargo.toml"
+  "${RUST_VENDOR_DIR}/vnt-core-2.0.0/build.rs"
+  "${RUST_VENDOR_DIR}/tun-rs-2.5.7/src/*.rs"
+  "${RUST_VENDOR_DIR}/tun-rs-2.5.7/Cargo.toml"
+  "${RUST_VENDOR_DIR}/tun-rs-2.5.7/build.rs"
 )
 
 add_custom_command(

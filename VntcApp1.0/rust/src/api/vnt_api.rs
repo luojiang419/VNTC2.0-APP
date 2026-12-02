@@ -85,7 +85,7 @@ pub fn init_log_with_path(log_dir: String, config_path: String) -> anyhow::Resul
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct VntConfig {
     pub tap: bool,
     pub token: String,
@@ -561,7 +561,7 @@ fn convert_to_core_config(vnt_config: &VntConfig) -> anyhow::Result<(CoreConfig,
     let port_mapping = vnt_config
         .port_mapping_list
         .iter()
-        .map(|value| PortMapping::from_str(value).map_err(anyhow::Error::msg))
+        .map(|value| parse_vnt_port_mapping(value))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let ip = match &vnt_config.ip {
@@ -628,6 +628,20 @@ fn convert_to_core_config(vnt_config: &VntConfig) -> anyhow::Result<(CoreConfig,
         },
         connect_targets,
     ))
+}
+
+fn parse_vnt_port_mapping(value: &str) -> anyhow::Result<PortMapping> {
+    let value = value.trim();
+    if let Some((protocol, rest)) = value
+        .split_once(':')
+        .filter(|(_, rest)| !rest.starts_with("//"))
+    {
+        let (source, destination) = rest.split_once('-').context("缺少端口映射目标")?;
+        let (target, port) = destination.rsplit_once(':').context("缺少目标端口")?;
+        return PortMapping::from_str(&format!("{protocol}://{source}-{target}-{target}:{port}"))
+            .map_err(anyhow::Error::msg);
+    }
+    PortMapping::from_str(value).map_err(anyhow::Error::msg)
 }
 
 const MACOS_UTUN_NAME_MAX_LEN: usize = 16;
@@ -1189,7 +1203,8 @@ impl RustRegisterInfo {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RustDeviceConfig {
     pub virtual_ip: String,
     pub virtual_netmask: String,
@@ -1295,9 +1310,23 @@ impl From<NatInfo> for RustNatInfo {
 mod tests {
     use super::{
         normalize_requested_mtu, normalize_requested_tun_name_with_platform_policy,
-        p2p_diagnostic_state,
+        p2p_diagnostic_state, parse_vnt_port_mapping,
     };
     use vnt_core::context::config::WIREGUARD_MAX_MTU;
+
+    #[test]
+    fn accepts_v2_and_legacy_port_mapping_formats() {
+        let current =
+            parse_vnt_port_mapping("tcp://127.0.0.1:8080-10.26.0.3-192.168.50.10:80").unwrap();
+        assert_eq!(current.virtual_target_ip.to_string(), "10.26.0.3");
+        assert_eq!(current.dst_host, "192.168.50.10");
+        let legacy = parse_vnt_port_mapping("udp:127.0.0.1:5353-10.26.0.3:53").unwrap();
+        assert_eq!(
+            legacy.to_string(),
+            "udp://127.0.0.1:5353-10.26.0.3-10.26.0.3:53"
+        );
+        assert!(parse_vnt_port_mapping("tcp:127.0.0.1:8080-10.26.0.3:0").is_err());
+    }
 
     #[test]
     fn wireguard_mtu_is_capped_without_changing_ordinary_vnt() {
@@ -1418,6 +1447,7 @@ mod ios_ffi {
     use std::collections::hash_map::DefaultHasher;
     use std::ffi::CStr;
     use std::hash::{Hash, Hasher};
+    use std::os::fd::{BorrowedFd, IntoRawFd};
     use std::os::raw::c_char;
     use std::sync::OnceLock;
 
@@ -1427,6 +1457,7 @@ mod ios_ffi {
         #[allow(dead_code)]
         network_manager: NetworkManager,
         core_api: CoreVntApi,
+        tun_config: RustDeviceConfig,
     }
 
     static IOS_TUNNEL: OnceLock<Mutex<Option<IosTunnelInstance>>> = OnceLock::new();
@@ -1484,6 +1515,105 @@ mod ios_ffi {
     pub extern "C" fn vnt_ios_stop_tunnel() {
         if let Ok(mut guard) = tunnel_slot().lock() {
             guard.take();
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn vnt_ios_start_tunnel_json(fd: i32, configuration: *const c_char) -> i32 {
+        let result = (|| -> anyhow::Result<()> {
+            let configuration = read_c_string(configuration, "configuration")?;
+            let config: VntConfig = serde_json::from_str(&configuration)?;
+            let instance = create_tunnel_instance_from_config(fd, config)?;
+            let mut guard = tunnel_slot()
+                .lock()
+                .map_err(|_| anyhow!("iOS tunnel 状态锁已损坏"))?;
+            guard.replace(instance);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => 0,
+            Err(error) => {
+                log::error!("iOS 启动组网失败: {error:#}");
+                -10
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn vnt_ios_copy_snapshot() -> *mut c_char {
+        let guard = tunnel_slot().lock().unwrap();
+        let snapshot = match guard.as_ref() {
+            Some(instance) => {
+                let api = &instance.core_api;
+                let current = current_device_from_api(api);
+                let peers: Vec<_> = api
+                    .client_ips()
+                    .into_iter()
+                    .map(|client| RustPeerClientInfo {
+                        virtual_ip: client.ip.to_string(),
+                        name: client.name,
+                        status: if client.online { "Online" } else { "Offline" }.to_string(),
+                        client_secret: false,
+                    })
+                    .collect();
+                let routes: Vec<_> = api
+                    .client_ips()
+                    .into_iter()
+                    .map(|client| {
+                        (
+                            client.ip.to_string(),
+                            build_route_from_api(api, client.ip)
+                                .into_iter()
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                let peer_nat: serde_json::Map<String, serde_json::Value> = api
+                    .client_ips()
+                    .into_iter()
+                    .filter_map(|client| {
+                        api.peer_nat_info(&client.ip).map(|nat| {
+                            (
+                                client.ip.to_string(),
+                                serde_json::json!(RustNatInfo::from(nat)),
+                            )
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "serviceState": "running",
+                    "status": if api.network().is_some() { 1 } else { 0 },
+                    "running": true,
+                    "connectionState": if api.network().is_some() { "connected" } else { "connecting" },
+                    "virtualIp": current.virtual_ip,
+                    "connectTarget": current.connect_server,
+                    "tun": instance.tun_config,
+                    "network": {
+                        "currentDevice": current, "peers": peers, "routes": routes,
+                        "natInfo": api.nat_info().map(RustNatInfo::from).unwrap_or_default(),
+                        "peerNat": peer_nat,
+                        "diagnostics": p2p_diagnostics_from_api(api),
+                        "upStream": convert(total_traffic(api, true)),
+                        "downStream": convert(total_traffic(api, false)),
+                        "traffic": api.all_traffic_info().into_iter().map(|info| (
+                            info.ip.to_string(), info.tx_bytes.to_string(), info.rx_bytes.to_string()
+                        )).collect::<Vec<_>>(),
+                    }
+                })
+            }
+            None => {
+                serde_json::json!({"serviceState":"running", "connectionState":"disconnected", "status":-1, "running":false})
+            }
+        };
+        std::ffi::CString::new(snapshot.to_string())
+            .unwrap()
+            .into_raw()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn vnt_ios_free_string(value: *mut c_char) {
+        if !value.is_null() {
+            drop(unsafe { std::ffi::CString::from_raw(value) });
         }
     }
 
@@ -1554,30 +1684,45 @@ mod ios_ffi {
         mtu: Option<u32>,
     ) -> anyhow::Result<IosTunnelInstance> {
         let vnt_config = build_ios_vnt_config(server_addr, token, device_name, mtu);
+        create_tunnel_instance_from_config(fd, vnt_config)
+    }
+
+    fn create_tunnel_instance_from_config(
+        fd: i32,
+        vnt_config: VntConfig,
+    ) -> anyhow::Result<IosTunnelInstance> {
+        // packetFlow 保留原始 fd，Rust 只关闭自己持有的副本。
+        let tunnel_fd = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .context("复制 iOS VPN fd 失败")?;
         let (core_config, _) = convert_to_core_config(&vnt_config)?;
         let runtime = Runtime::new().context("创建 iOS Tokio Runtime 失败")?;
         let task_manager = TaskGroupManager::new();
         let (task_group, task_group_guard) = task_manager.create_task()?;
 
-        let network_manager = runtime.block_on(async move {
+        let (network_manager, tun_config) = runtime.block_on(async move {
             let mut network_manager =
-                NetworkManager::create_network(Box::new(core_config), task_group)
+                NetworkManager::create_network(Box::new(core_config.clone()), task_group)
                     .await
                     .context("创建 iOS VNT 网络实例失败")?;
             let register_response = network_manager
                 .register()
                 .await
                 .context("iOS 注册到 VNTS 2.0 服务端失败")?;
-            if let RegisterResponse::Failed(error) = register_response {
-                return Err(anyhow!("iOS 注册到 VNTS 2.0 服务端失败: {}", error.message));
-            }
+            let network_addr = match register_response {
+                RegisterResponse::Success(network_addr) => network_addr,
+                RegisterResponse::Failed(error) => {
+                    return Err(anyhow!("iOS 注册到 VNTS 2.0 服务端失败: {}", error.message))
+                }
+            };
+            let tun_config = build_android_tun_config(&network_addr, &core_config)?;
             if !network_manager.is_no_tun() {
                 network_manager
-                    .start_tun_fd(Some(fd))
+                    .start_tun_fd(Some(tunnel_fd.into_raw_fd()))
                     .await
                     .context("启动 iOS VPN fd 失败")?;
             }
-            Ok::<_, anyhow::Error>(network_manager)
+            Ok::<_, anyhow::Error>((network_manager, tun_config))
         })?;
 
         let core_api = network_manager.vnt_api();
@@ -1586,6 +1731,7 @@ mod ios_ffi {
             _task_group_guard: task_group_guard,
             network_manager,
             core_api,
+            tun_config,
         })
     }
 

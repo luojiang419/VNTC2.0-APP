@@ -1,3 +1,5 @@
+import 'package:vnt_app/src/rust/api/vnt_api.dart';
+
 import 'remote_assist_constants.dart';
 
 enum RemoteAssistPlatform {
@@ -158,6 +160,7 @@ class RemoteAssistPeer {
     required this.version,
     required this.hasPresence,
     required this.lastSeen,
+    this.route,
   });
 
   final String key;
@@ -172,6 +175,7 @@ class RemoteAssistPeer {
   final String version;
   final bool hasPresence;
   final DateTime? lastSeen;
+  final RustRoute? route;
 
   bool get canControlOthers =>
       supportedRoles.contains(RemoteAssistConstants.capabilityController);

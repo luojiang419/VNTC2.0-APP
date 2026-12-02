@@ -251,6 +251,9 @@ fn complete_local_ipv4s(mut candidates: Vec<Ipv4Addr>, preferred: Ipv4Addr) -> V
 }
 
 pub async fn query_udp_public_addr_loop(app_context: AppState, socket_manager: SocketManager) {
+    // Leave the second socket's mappings untouched until an adaptive sample.
+    // Reusing a previous STUN mapping would distort the measured port step.
+    let adaptive = app_context.nat_info.adaptive_punch().is_some();
     let mut udp_stun_servers = app_context.udp_stun();
     if udp_stun_servers.is_empty() {
         udp_stun_servers = default_udp_stun();
@@ -265,9 +268,15 @@ pub async fn query_udp_public_addr_loop(app_context: AppState, socket_manager: S
             Ok(mut addr) => {
                 if let Some(addr) = addr.next()
                     && let Some(w) = socket_manager.udp_socket_manager_as_ref()
-                    && let Err(e) = w.detect_pub_addrs(&stun_request, addr).await
                 {
-                    log::info!("detect_pub_addrs {e:?} {addr:?}");
+                    let result = if adaptive {
+                        w.send_to(&stun_request, (0, addr)).await
+                    } else {
+                        w.detect_pub_addrs(&stun_request, addr).await
+                    };
+                    if let Err(e) = result {
+                        log::info!("detect_pub_addrs {e:?} {addr:?}");
+                    }
                 }
             }
             Err(e) => {
@@ -276,7 +285,13 @@ pub async fn query_udp_public_addr_loop(app_context: AppState, socket_manager: S
         }
         let not_port = app_context
             .get_nat_info()
-            .map(|v| v.public_udp_ports.contains(&0))
+            .map(|v| {
+                if adaptive {
+                    v.public_udp_ports.first().is_none_or(|port| *port == 0)
+                } else {
+                    v.public_udp_ports.contains(&0)
+                }
+            })
             .unwrap_or(true);
         if not_port {
             tokio::time::sleep(Duration::from_secs(2)).await;

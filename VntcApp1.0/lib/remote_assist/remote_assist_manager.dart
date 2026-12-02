@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:vnt_app/src/rust/api/vnt_api.dart';
 import 'package:vnt_app/vnt/vnt_manager.dart';
 
 import 'remote_assist_constants.dart';
@@ -163,6 +164,7 @@ class RemoteAssistManager extends ChangeNotifier {
               networkName: networkName,
               status: trimToEmpty(device.status),
               isOnline: trimToEmpty(device.status).toLowerCase() == 'online',
+              route: box.route(device.virtualIp),
             ),
           );
         }
@@ -390,6 +392,7 @@ class RemoteAssistManager extends ChangeNotifier {
         networkName: peer.networkName,
         status: peer.status,
         isOnline: peer.isOnline,
+        route: peer.route,
         platform: presence?.platform ??
             inferRemoteAssistPlatformFromDeviceName(displayName),
         supportedRoles: presence?.supportedRoles ?? const <String>[],
@@ -424,6 +427,7 @@ class _RemoteAssistPeerSeed {
     required this.networkName,
     required this.status,
     required this.isOnline,
+    required this.route,
   });
 
   final String key;
@@ -432,6 +436,7 @@ class _RemoteAssistPeerSeed {
   final String networkName;
   final String status;
   final bool isOnline;
+  final RustRoute? route;
 }
 
 class _RemoteAssistLocalNode {

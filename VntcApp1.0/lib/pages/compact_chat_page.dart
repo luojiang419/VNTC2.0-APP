@@ -8,11 +8,25 @@ import 'package:vnt_app/chat/chat_manager.dart';
 import 'package:vnt_app/chat/chat_models.dart';
 import 'package:vnt_app/screenshot/system_screenshot_service.dart';
 import 'package:vnt_app/theme/app_theme.dart';
+import 'package:vnt_app/theme/app_theme_tokens.dart';
 import 'package:vnt_app/utils/responsive_utils.dart';
 import 'package:vnt_app/utils/toast_utils.dart';
+import 'package:vnt_app/widgets/mobile_a_surface.dart';
+
+enum _MobileChatFilter { online, hall, direct }
 
 class CompactChatPage extends StatefulWidget {
-  const CompactChatPage({super.key});
+  const CompactChatPage(
+      {super.key,
+      this.professional = false,
+      this.mobileOptions,
+      this.onOpenGroups,
+      this.mobileActive = false});
+
+  final bool professional;
+  final Widget? mobileOptions;
+  final VoidCallback? onOpenGroups;
+  final bool mobileActive;
 
   @override
   State<CompactChatPage> createState() => _CompactChatPageState();
@@ -25,6 +39,13 @@ class _CompactChatPageState extends State<CompactChatPage> {
   String? _pendingScreenshotPath;
   bool _sending = false;
   bool _clearing = false;
+  String? _mobileConversationId;
+  final _mobileSearch = TextEditingController();
+  _MobileChatFilter _mobileFilter = _MobileChatFilter.online;
+  String? _mobileHallId;
+  final _mobileScreenshotDrafts = <String, String>{};
+  bool get _mobile => widget.mobileOptions != null;
+  final _mobileDrafts = <String, String>{};
 
   @override
   void initState() {
@@ -38,6 +59,10 @@ class _CompactChatPageState extends State<CompactChatPage> {
     if (pendingScreenshotPath != null && !_sending) {
       unawaited(_deletePendingScreenshot(pendingScreenshotPath));
     }
+    for (final path in _mobileScreenshotDrafts.values) {
+      unawaited(_deletePendingScreenshot(path));
+    }
+    _mobileSearch.dispose();
     _textController.dispose();
     super.dispose();
   }
@@ -59,6 +84,7 @@ class _CompactChatPageState extends State<CompactChatPage> {
                 text: '当前平台暂未接入聊天室',
               );
             }
+            if (_mobile) return _buildMobileWorkspace(isDark);
             final conversation = _resolveHallConversation();
             if (conversation == null) {
               _openFirstHallWhenReady();
@@ -71,53 +97,9 @@ class _CompactChatPageState extends State<CompactChatPage> {
               );
             }
             _ensureConversationOpen(conversation);
-            final messages = _manager.selectedConversationId == conversation.id
-                ? _manager.selectedMessages
-                : const <ChatMessageRecord>[];
             return Padding(
-              padding: EdgeInsets.fromLTRB(
-                context.spacingSmall,
-                context.spacingSmall,
-                context.spacingSmall,
-                context.spacingSmall,
-              ),
-              child: Container(
-                key: const ValueKey('compact-chat-panel'),
-                decoration: BoxDecoration(
-                  color: isDark
-                      ? AppTheme.darkCardBackground
-                      : AppTheme.lightCardBackground,
-                  borderRadius: BorderRadius.circular(context.cardRadius),
-                ),
-                child: Column(
-                  children: [
-                    _buildHeader(isDark, conversation),
-                    Expanded(
-                      child: messages.isEmpty
-                          ? Center(
-                              child: Text(
-                                '还没有消息',
-                                style: TextStyle(
-                                  color: isDark
-                                      ? AppTheme.darkTextSecondary
-                                      : AppTheme.lightTextSecondary,
-                                ),
-                              ),
-                            )
-                          : ListView.builder(
-                              padding: EdgeInsets.all(context.cardPaddingSmall),
-                              itemCount: messages.length,
-                              itemBuilder: (context, index) =>
-                                  _buildMessageBubble(
-                                isDark,
-                                messages[index],
-                              ),
-                            ),
-                    ),
-                    _buildComposer(isDark, conversation),
-                  ],
-                ),
-              ),
+              padding: EdgeInsets.all(context.spacingSmall),
+              child: _buildThread(isDark, conversation),
             );
           },
         ),
@@ -125,7 +107,270 @@ class _CompactChatPageState extends State<CompactChatPage> {
     );
   }
 
-  Widget _buildHeader(bool isDark, ChatConversation conversation) {
+  Widget _buildThread(bool isDark, ChatConversation conversation,
+      {bool split = false}) {
+    final messages = _manager.selectedConversationId == conversation.id
+        ? _manager.selectedMessages
+        : const <ChatMessageRecord>[];
+    final tokens = context.themeTokens;
+    return Container(
+      key: const ValueKey('compact-chat-panel'),
+      decoration: BoxDecoration(
+        color: _mobile
+            ? tokens.surface
+            : isDark
+                ? AppTheme.darkCardBackground
+                : AppTheme.lightCardBackground,
+        borderRadius: BorderRadius.circular(context.cardRadius),
+        border: _mobile ? Border.all(color: tokens.outline) : null,
+      ),
+      child: Column(children: [
+        _buildHeader(isDark, conversation, split: split),
+        Expanded(
+            child: messages.isEmpty
+                ? Center(
+                    child: Text('还没有消息',
+                        style: TextStyle(color: tokens.textSecondary)))
+                : ListView.builder(
+                    key: ValueKey(conversation.id),
+                    padding: EdgeInsets.all(context.cardPaddingSmall),
+                    itemCount: messages.length,
+                    itemBuilder: (context, index) =>
+                        _buildMessageBubble(isDark, messages[index]),
+                  )),
+        _buildComposer(isDark, conversation),
+      ]),
+    );
+  }
+
+  Widget _buildMobileWorkspace(bool isDark) =>
+      LayoutBuilder(builder: (context, bounds) {
+        final split = widget.professional && bounds.maxWidth >= 570;
+        final conversation = _manager.conversations
+            .where((item) => item.id == _mobileConversationId)
+            .firstOrNull;
+        if (split &&
+            widget.mobileActive &&
+            conversation == null &&
+            !_openingDefaultThread) {
+          final first =
+              _resolveHallConversation() ?? _manager.conversations.firstOrNull;
+          if (first != null) {
+            _openingDefaultThread = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              _openingDefaultThread = false;
+              if (mounted &&
+                  _mobileConversationId == null &&
+                  widget.mobileActive) {
+                _openMobileThread(first.id);
+              }
+            });
+          }
+        }
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+          child: !split && conversation != null
+              ? _buildThread(isDark, conversation)
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                      MobileAHeader(
+                          title: '聊天',
+                          icon: Icons.chat_bubble_outline,
+                          options: widget.mobileOptions),
+                      const SizedBox(height: 8),
+                      Expanded(
+                          child: split
+                              ? Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                      Expanded(
+                                          flex: 2,
+                                          child:
+                                              _buildMobileConversationList()),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                          flex: 3,
+                                          child: conversation == null
+                                              ? const Center(
+                                                  child: Text('选择会话'))
+                                              : _buildThread(
+                                                  isDark, conversation,
+                                                  split: true)),
+                                    ])
+                              : _buildMobileConversationList()),
+                    ]),
+        );
+      });
+
+  bool _openingDefaultThread = false;
+
+  Widget _buildMobileConversationList() {
+    final tokens = context.themeTokens;
+    final query = _mobileSearch.text.trim().toLowerCase();
+    final professional = widget.professional;
+    final online = professional && _mobileFilter == _MobileChatFilter.online;
+    final halls = _manager.halls;
+    final hallFilter =
+        halls.any((hall) => hall.id == _mobileHallId) ? _mobileHallId : null;
+    final hallNames = {for (final hall in halls) hall.id: hall.networkName};
+    bool matches(String hallId, String text) =>
+        (!professional || hallFilter == null || hallFilter == hallId) &&
+        '$text ${hallNames[hallId] ?? ''}'.toLowerCase().contains(query);
+    final conversations = _manager.conversations
+        .where((item) =>
+            (!professional ||
+                (_mobileFilter == _MobileChatFilter.hall
+                    ? item.type != ChatConversationType.direct
+                    : item.type == ChatConversationType.direct)) &&
+            matches(item.hallId, '${item.title} ${item.peerVirtualIp ?? ''}'))
+        .toList()
+      ..sort(
+          (a, b) => b.lastMessageAtEpochMs.compareTo(a.lastMessageAtEpochMs));
+    final peers = _manager.onlinePeers
+        .where((peer) =>
+            peer.isOnline &&
+            matches(peer.hallId, '${peer.displayName} ${peer.virtualIp}'))
+        .toList();
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      TextField(
+        controller: _mobileSearch,
+        onChanged: (_) => setState(() {}),
+        decoration: InputDecoration(
+            prefixIcon: const Icon(Icons.search),
+            hintText: online ? '搜索在线用户或虚拟 IP' : '搜索会话',
+            isDense: true),
+      ),
+      if (professional) ...[
+        const SizedBox(height: 8),
+        if (halls.length > 1)
+          DropdownButtonFormField<String>(
+            key: ValueKey(hallFilter),
+            initialValue: hallFilter ?? '',
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: '组网范围', isDense: true),
+            items: [
+              const DropdownMenuItem(value: '', child: Text('全部组网')),
+              for (final hall in halls)
+                DropdownMenuItem(value: hall.id, child: Text(hall.networkName))
+            ],
+            onChanged: (value) => setState(() => _mobileHallId = value),
+          ),
+        SegmentedButton<_MobileChatFilter>(
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: _MobileChatFilter.online, label: Text('在线用户')),
+            ButtonSegment(value: _MobileChatFilter.hall, label: Text('大厅')),
+            ButtonSegment(value: _MobileChatFilter.direct, label: Text('私聊'))
+          ],
+          selected: {_mobileFilter},
+          onSelectionChanged: (values) =>
+              setState(() => _mobileFilter = values.single),
+        ),
+      ],
+      const SizedBox(height: 8),
+      Expanded(
+          child: Material(
+        color: tokens.surface,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(15),
+            side: BorderSide(color: tokens.outline)),
+        clipBehavior: Clip.antiAlias,
+        child: (online ? peers.isEmpty : conversations.isEmpty)
+            ? Center(
+                child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(8),
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      Text(
+                          !_manager.hasActiveVntConnections && query.isEmpty
+                              ? _emptyMessage
+                              : online
+                                  ? '暂无匹配的在线用户'
+                                  : '暂无匹配会话',
+                          style: TextStyle(color: tokens.textSecondary)),
+                      if (!_manager.hasActiveVntConnections && query.isEmpty)
+                        TextButton(
+                            onPressed: widget.onOpenGroups,
+                            child: const Text('前往组网')),
+                    ])))
+            : ListView.separated(
+                itemCount: online ? peers.length : conversations.length,
+                separatorBuilder: (context, index) =>
+                    const Divider(height: 1, indent: 12, endIndent: 12),
+                itemBuilder: (context, index) {
+                  if (online) {
+                    final peer = peers[index];
+                    return ListTile(
+                      leading: const CircleAvatar(
+                          child: Icon(Icons.person_outline, size: 18)),
+                      title: Text(peer.displayName,
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(hallNames[peer.hallId] ?? peer.hallTitle,
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                      trailing: Text(peer.virtualIp),
+                      onTap: _sending ? null : () => _openMobilePeer(peer),
+                    );
+                  }
+                  final item = conversations[index];
+                  final hall = item.type == ChatConversationType.hall;
+                  return ListTile(
+                    selected: item.id == _mobileConversationId,
+                    leading: CircleAvatar(
+                        child: Icon(
+                            hall ? Icons.forum_outlined : Icons.person_outline,
+                            size: 18)),
+                    title: Text(item.title,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(item.peerVirtualIp ??
+                        hallNames[item.hallId] ??
+                        (hall ? '组网大厅' : '群组房间')),
+                    trailing: item.unreadCount > 0
+                        ? Badge(label: Text('${item.unreadCount}'))
+                        : const Icon(Icons.chevron_right),
+                    onTap: _sending ? null : () => _openMobileThread(item.id),
+                  );
+                },
+              ),
+      )),
+    ]);
+  }
+
+  void _showMobileThread(String? id) {
+    final previous = _mobileConversationId;
+    if (previous == id) return;
+    if (previous != null) {
+      _mobileDrafts[previous] = _textController.text;
+      if (_pendingScreenshotPath case final path?) {
+        _mobileScreenshotDrafts[previous] = path;
+      }
+    }
+    FocusScope.of(context).unfocus();
+    _textController.text = _mobileDrafts[id] ?? '';
+    setState(() {
+      _mobileConversationId = id;
+      _pendingScreenshotPath = _mobileScreenshotDrafts.remove(id);
+    });
+  }
+
+  void _openMobileThread(String id) {
+    _showMobileThread(id);
+    unawaited(_manager.openConversation(id));
+  }
+
+  Future<void> _openMobilePeer(ChatPeerPresence peer) async {
+    try {
+      await _manager.openDirectChat(peer);
+      if (mounted && _manager.selectedConversationId != null) {
+        _showMobileThread(_manager.selectedConversationId);
+      }
+    } catch (error) {
+      if (mounted) showTopToast(context, '打开私聊失败：$error', isSuccess: false);
+    }
+  }
+
+  Widget _buildHeader(bool isDark, ChatConversation conversation,
+      {required bool split}) {
     final outline = isDark
         ? Colors.white.withValues(alpha: 0.08)
         : Colors.black.withValues(alpha: 0.08);
@@ -141,6 +386,16 @@ class _CompactChatPageState extends State<CompactChatPage> {
       ),
       child: Row(
         children: [
+          if (_mobile && !split)
+            IconButton(
+                tooltip: '返回会话',
+                icon: const Icon(Icons.arrow_back),
+                onPressed: _sending
+                    ? null
+                    : () {
+                        _showMobileThread(null);
+                        _manager.clearSelectedConversation();
+                      }),
           Expanded(
             child: Text(
               conversation.title,
@@ -154,19 +409,21 @@ class _CompactChatPageState extends State<CompactChatPage> {
               ),
             ),
           ),
-          IconButton(
-            key: const ValueKey('compact-chat-clear-button'),
-            onPressed: _clearing
-                ? null
-                : () => _confirmClearHallMessages(conversation),
-            tooltip: '清空聊天大厅内容',
-            icon: _clearing
-                ? const SizedBox.square(
-                    dimension: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.delete_sweep_outlined),
-          ),
+          if (_mobile && !split) widget.mobileOptions!,
+          if (!_mobile && conversation.type == ChatConversationType.hall)
+            IconButton(
+              key: const ValueKey('compact-chat-clear-button'),
+              onPressed: _clearing
+                  ? null
+                  : () => _confirmClearHallMessages(conversation),
+              tooltip: '清空聊天大厅内容',
+              icon: _clearing
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.delete_sweep_outlined),
+            ),
         ],
       ),
     );

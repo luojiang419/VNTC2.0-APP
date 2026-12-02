@@ -6,8 +6,9 @@ use crate::protocol::transmission::TransmissionBytes;
 use crate::tunnel_core::p2p::inbound::P2pInboundHandler;
 use crate::tunnel_core::p2p::outbound::P2pOutbound;
 use crate::tunnel_core::p2p::route_table::RouteTable;
+use crate::tunnel_core::p2p::transport::adaptive_punch::AdaptivePunch;
 use crate::tunnel_core::p2p::transport::nat_test::{
-    my_nat_info, query_tcp_public_addr_loop, query_udp_public_addr_loop,
+    default_udp_stun, my_nat_info, query_tcp_public_addr_loop, query_udp_public_addr_loop,
 };
 use crate::tunnel_core::p2p::transport::punch::{
     PunchRequestQueue, PunchTaskContext, SymmetricUdpPool, punch_task,
@@ -50,6 +51,19 @@ pub async fn init_tunnel(
     let transport_socket_manager = tunnel_dispatcher.socket_manager();
     let symmetric_udp_pool = SymmetricUdpPool::new(transport_socket_manager.clone());
     let route_table = app_state.route_table.clone();
+    if let Some(udp) = transport_socket_manager.udp_socket_manager_as_ref() {
+        let mut stun = app_state.udp_stun();
+        if stun.is_empty() {
+            stun = default_udp_stun();
+        }
+        if stun.len() >= 3 {
+            app_state.nat_info.set_adaptive_punch(AdaptivePunch::new(
+                udp.clone(),
+                route_table.clone(),
+                stun,
+            ));
+        }
+    }
     let (priority_punch_queue, priority_punch_requests) = PunchRequestQueue::new();
     let socket_manager = P2pOutbound::new(
         transport_socket_manager.clone(),
@@ -77,6 +91,7 @@ pub async fn init_tunnel(
         network: app_state.network.clone(),
         server_info: app_state.server_info_collection.clone(),
         punch_backoff: app_state.punch_backoff.clone(),
+        nat_info: app_state.nat_info.clone(),
         punch_info_getter: Arc::new(move || app_state_for_punch.get_punch_info()),
         priority_queue: priority_punch_queue,
         symmetric_udp_pool: symmetric_udp_pool.clone(),
@@ -392,6 +407,7 @@ pub async fn tunnel_dispatch_task(
         log::info!("tunnel {:?}-{:?}", tunnel.protocol(), tunnel.remote_addr());
         let p2p_inbound_handler = p2p_inbound_handler.clone();
         let nat_info = nat_info.clone();
+        let adaptive_punch = nat_info.adaptive_punch();
         let p2p_socket_manager = p2p_socket_manager.clone();
         task_group.spawn(async move {
             let mut buf = vec![0; 65536];
@@ -406,12 +422,17 @@ pub async fn tunnel_dispatch_task(
                         break;
                     }
                 };
-                if tunnel.protocol().is_udp()
-                    && rust_p2p_core::stun::is_stun_response(&buf[..len])
-                    && let Some(pub_addr) = rust_p2p_core::stun::recv_stun_response(&buf[..len])
-                {
-                    nat_info.update_public_addr(route_key.index(), pub_addr);
-                    continue;
+                if tunnel.protocol().is_udp() && len >= 20 {
+                    let packet = &buf[..len];
+                    if rust_p2p_core::stun::is_stun_response(packet)
+                        && let Some(pub_addr) = rust_p2p_core::stun::recv_stun_response(packet)
+                    {
+                        nat_info.update_public_addr(route_key.index(), pub_addr);
+                        if let Some(punch) = &adaptive_punch {
+                            punch.handle_stun(route_key, packet, pub_addr);
+                        }
+                        continue;
+                    }
                 }
                 let mut bytes = TransmissionBytes::zeroed(len);
                 bytes.copy_from_slice(&buf[..len]);

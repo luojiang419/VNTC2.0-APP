@@ -12,18 +12,17 @@ import 'package:vnt_app/src/rust/api/vnt_api.dart';
 import 'package:vnt_app/utils/toast_utils.dart';
 import 'package:vnt_app/utils/responsive_utils.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:vnt_app/file_saver.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:vnt_app/system_tray_manager.dart';
-import 'package:vnt_app/ios_vpn_service.dart';
 import 'package:vnt_app/vnt/virtual_network_adapter_manager.dart';
+
+import 'package:vnt_app/pages/mobile_config_import.dart';
 
 /// 配置列表页面
 class ConfigListPage extends StatefulWidget {
   final Function(NetworkConfig)? onConfigSelected;
   final Function(VoidCallback)? onRefreshCallback;
   final void Function(Future<void> Function())? onImportCallback;
+  final void Function(Future<void> Function(NetworkConfig))? onExportCallback;
   final VoidCallback? onDataChanged;
 
   const ConfigListPage({
@@ -31,6 +30,7 @@ class ConfigListPage extends StatefulWidget {
     this.onConfigSelected,
     this.onRefreshCallback,
     this.onImportCallback,
+    this.onExportCallback,
     this.onDataChanged,
   });
 
@@ -52,6 +52,7 @@ class _ConfigListPageState extends State<ConfigListPage> {
     // 将刷新方法传递给父组件
     widget.onRefreshCallback?.call(_loadConfigs);
     widget.onImportCallback?.call(_importSingleConfig);
+    widget.onExportCallback?.call(_exportSingleConfig);
   }
 
   @override
@@ -706,12 +707,6 @@ class _ConfigListPageState extends State<ConfigListPage> {
 
   // 连接VNT
   Future<void> _connectVnt(NetworkConfig config) async {
-    // iOS使用VPN连接
-    if (Platform.isIOS) {
-      await _connectViaIOSVPN(config);
-      return;
-    }
-
     if (vntManager.systemServiceModeActive) {
       try {
         await vntManager.connectWithSystemService(config);
@@ -730,7 +725,7 @@ class _ConfigListPageState extends State<ConfigListPage> {
       return;
     }
 
-    // 其他平台使用Rust直接连接
+    // 通过平台连接工厂启动组网
     // 检查是否已有连接
     if (vntManager.hasConnection()) {
       if (!vntManager.supportMultiple()) {
@@ -976,130 +971,11 @@ class _ConfigListPageState extends State<ConfigListPage> {
     showTopToast(context, errorMsg, isSuccess: false);
   }
 
-  /// iOS VPN连接
-  Future<void> _connectViaIOSVPN(NetworkConfig config) async {
-    try {
-      debugPrint('[iOS VPN] Starting VPN connection for: ${config.configName}');
-
-      // 保存配置到App Group
-      await IOSVPNService.saveConfig(
-        serverAddress: config.serverAddress,
-        token: config.token,
-      );
-
-      // 启动VPN
-      final success = await IOSVPNService.startVPN(
-        serverAddress: config.serverAddress,
-        token: config.token,
-        deviceName: config.deviceName,
-      );
-
-      if (success) {
-        // iOS VPN连接成功
-        if (mounted) {
-          showTopToast(context, '[${config.configName}] VPN连接成功',
-              isSuccess: true);
-          // 调用回调，连接成功后返回主界面默认落点
-          widget.onConfigSelected?.call(config);
-        }
-
-        debugPrint('[iOS VPN] Connection successful');
-      } else {
-        if (mounted) {
-          showTopToast(context, '[${config.configName}] VPN连接失败，请确认已添加VPN权限',
-              isSuccess: false);
-        }
-        debugPrint('[iOS VPN] Connection failed');
-      }
-    } catch (e) {
-      debugPrint('[iOS VPN] Connection error: $e');
-      if (mounted) {
-        showTopToast(context, '[${config.configName}] VPN连接异常: $e',
-            isSuccess: false);
-      }
-    }
-  }
-
   // 导出单个配置
   Future<void> _exportSingleConfig(NetworkConfig config) async {
     try {
-      if (Platform.isAndroid) {
-        final directory = await getTemporaryDirectory();
-        final fileName =
-            '${config.configName}_${DateTime.now().millisecondsSinceEpoch}.json';
-        final filePath = '${directory.path}/$fileName';
-
-        await _dataPersistence.exportSingleConfig(filePath, config);
-
-        // 验证临时文件是否创建成功
-        final tempFile = File(filePath);
-        if (!await tempFile.exists()) {
-          throw Exception('临时文件创建失败');
-        }
-
-        final success = await FileSaver.copyFile(
-          sourceFilePath: filePath,
-          fileName: fileName,
-          mimeType: 'application/json',
-        );
-
-        // 清理临时文件
-        if (await tempFile.exists()) {
-          await tempFile.delete();
-        }
-
-        if (mounted) {
-          if (success) {
-            showTopToast(context, '导出成功: $fileName', isSuccess: true);
-          } else {
-            showTopToast(context, '导出已取消', isSuccess: false);
-          }
-        }
-      } else if (Platform.isIOS) {
-        // iOS使用Share Sheet分享文件
-        final tempDir = await getTemporaryDirectory();
-        final fileName =
-            '${config.configName}_${DateTime.now().millisecondsSinceEpoch}.json';
-        final filePath = '${tempDir.path}/$fileName';
-
-        await _dataPersistence.exportSingleConfig(filePath, config);
-
-        // 验证临时文件是否创建成功
-        final tempFile = File(filePath);
-        if (!await tempFile.exists()) {
-          throw Exception('临时文件创建失败');
-        }
-
-        // 使用Share Sheet分享文件
-        try {
-          if (!mounted) return;
-          final box = context.findRenderObject() as RenderBox?;
-          final result = await Share.shareXFiles(
-            [XFile(filePath)],
-            sharePositionOrigin:
-                box != null ? box.localToGlobal(Offset.zero) & box.size : null,
-          );
-
-          if (mounted) {
-            if (result.status == ShareResultStatus.success) {
-              showTopToast(context, '配置已导出', isSuccess: true);
-            } else if (result.status == ShareResultStatus.dismissed) {
-              showTopToast(context, '操作已取消', isSuccess: false);
-            }
-          }
-        } catch (e) {
-          debugPrint('分享文件失败: $e');
-          if (mounted) {
-            showTopToast(context, '分享失败: $e', isSuccess: false);
-          }
-        }
-
-        // 延迟清理临时文件
-        Future.delayed(const Duration(seconds: 5), () async {
-          if (await tempFile.exists()) {
-            await tempFile.delete();
-          }
-        });
+      if (Platform.isAndroid || Platform.isIOS) {
+        await exportMobileConfig(context, config);
       } else {
         // Windows/macOS/Linux
         String? path = await FilePicker.platform.saveFile(
@@ -1127,6 +1003,13 @@ class _ConfigListPageState extends State<ConfigListPage> {
 
   // 导入单个配置
   Future<void> _importSingleConfig() async {
+    if (Platform.isAndroid || Platform.isIOS) {
+      if (await importMobileConfig(context) && mounted) {
+        await _loadConfigs();
+        widget.onDataChanged?.call();
+      }
+      return;
+    }
     try {
       FilePickerResult? result = await FilePicker.platform.pickFiles(
         type: FileType.any,

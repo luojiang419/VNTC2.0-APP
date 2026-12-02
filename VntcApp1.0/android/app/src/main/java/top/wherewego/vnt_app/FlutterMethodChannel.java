@@ -24,7 +24,6 @@ public class FlutterMethodChannel {
     private static final String CHANNEL = "top.wherewego.vnt/vpn";
 
     private volatile static MethodChannel channel;
-    private volatile static MethodChannel.Result pendingResult;
     private volatile static boolean tileStart = false;
     private volatile static String tileConfigKey = null; // 从磁贴选择的配置key
     private volatile static Context appContext; // 保存应用上下文
@@ -51,26 +50,23 @@ public class FlutterMethodChannel {
         channel = new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), CHANNEL);
         channel.setMethodCallHandler((call, result) -> {
                     switch (call.method) {
-                        case "startVpn":
-                            DeviceConfig config;
+                        case "prepareVpn":
+                            callback.prepareVpn(result);
+                            break;
+                        case "addVpnNetwork":
                             try {
                                 Map<String, Object> arguments = call.arguments();
-                                config = parseDeviceConfig(arguments);
+                                MyVpnService.addNetwork(appContext, (Integer) arguments.get("id"),
+                                        parseDeviceConfig(arguments), result);
                             } catch (Exception e) {
-                                result.error("VPN_ERROR", "Invalid DeviceConfig", e);
-                                return;
+                                result.error("VPN_ERROR", e.getMessage(), null);
                             }
-                            try {
-                                pendingResult = result;
-                                callback.startVpn(config);
-                            } catch (Exception e) {
-                                result.error("VPN_ERROR", e.getMessage(), e);
-                            }
-
                             break;
-                        case "stopVpn":
-                            callback.stopVpn();
-                            result.success(null);
+                        case "removeVpnNetwork":
+                            MyVpnService.removeNetwork((Integer) call.arguments(), result);
+                            break;
+                        case "removeAllVpnNetworks":
+                            MyVpnService.removeAllNetworks(result);
                             break;
                         case "protectVpnSocketFd":
                             Integer fd = call.argument("fd");
@@ -100,20 +96,6 @@ public class FlutterMethodChannel {
                     }
                 }
         );
-    }
-
-    public static void callSuccess(int fd) {
-        if (pendingResult != null) {
-            pendingResult.success(fd);
-        }
-        pendingResult = null;
-    }
-
-    public static void callError(String msg, Exception e) {
-        if (pendingResult != null) {
-            pendingResult.error("VPN_ERROR", msg, e);
-        }
-        pendingResult = null;
     }
 
     public static void startVnt(String configKey, Function<Boolean, Void> function) {
@@ -243,7 +225,6 @@ public class FlutterMethodChannel {
     private static DeviceConfig parseDeviceConfig(Map<String, Object> arguments) {
         String virtualIp = (String) arguments.get("virtualIp");
         String virtualNetmask = (String) arguments.get("virtualNetmask");
-        String virtualGateway = (String) arguments.get("virtualGateway");
         Integer mtu = (Integer) arguments.get("mtu");
 
         List<Map<String, String>> externalRouteList = (List<Map<String, String>>) arguments.get("externalRoute");
@@ -255,7 +236,8 @@ public class FlutterMethodChannel {
                 externalRoute.add(new DeviceConfig.Route(IpUtils.ipToInt(destination), IpUtils.ipToInt(netmask)));
             }
         }
-        return new DeviceConfig(IpUtils.ipToInt(virtualIp), IpUtils.ipToInt(virtualNetmask), IpUtils.ipToInt(virtualGateway), mtu, externalRoute);
+        return new DeviceConfig((String) arguments.get("name"), IpUtils.ipToInt(virtualIp),
+                IpUtils.ipToInt(virtualNetmask), mtu, externalRoute);
     }
 
     /**
@@ -286,9 +268,7 @@ public class FlutterMethodChannel {
     }
 
     public interface Callback {
-        int startVpn(DeviceConfig config);
-
-        void stopVpn();
+        void prepareVpn(MethodChannel.Result result);
 
         void moveToBack();
     }

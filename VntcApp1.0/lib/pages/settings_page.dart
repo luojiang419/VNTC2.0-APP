@@ -1,3 +1,4 @@
+import 'package:vnt_app/services/macos_startup_manager.dart';
 import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -55,6 +56,9 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _autoStart = false;
   bool _silentStart = false;
   bool _autoConnect = false;
+  bool _autoConnectAll = false;
+  static const _allConfigsKey = '__all_configs__';
+  final _macosStartupManager = MacosStartupManager();
   WindowCloseBehavior _closeBehavior = WindowCloseBehavior.ask;
   AppUpdateMode _updateMode = AppUpdateMode.manual;
   final List<(String, String)> _configNames = [];
@@ -64,9 +68,23 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    DataPersistence.windowCloseBehaviorChanges
+        .addListener(_onCloseBehaviorChanged);
     _loadData();
     // 注册刷新回调，让配置页面可以通知设置页面刷新
     widget.onRefreshCallback?.call(_loadData);
+  }
+
+  void _onCloseBehaviorChanged() {
+    final behavior = DataPersistence.windowCloseBehaviorChanges.value;
+    if (behavior != null && mounted) setState(() => _closeBehavior = behavior);
+  }
+
+  @override
+  void dispose() {
+    DataPersistence.windowCloseBehaviorChanges
+        .removeListener(_onCloseBehaviorChanged);
+    super.dispose();
   }
 
   Future<void> _loadData() async {
@@ -93,7 +111,12 @@ class _SettingsPageState extends State<SettingsPage> {
         }
       }
     }
+    if (Platform.isMacOS) {
+      _autoStart = await _macosStartupManager.isEnabled();
+      await _dataPersistence.saveAutoStart(_autoStart);
+    }
     _autoConnect = await _dataPersistence.loadAutoConnect() ?? false;
+    _autoConnectAll = await _dataPersistence.loadAutoConnectAll();
     _closeBehavior = await _dataPersistence.loadWindowCloseBehavior();
     _screenshotShortcut = await _screenshotShortcutPreferences.load();
     if (AppVersion.updateEnabled) {
@@ -677,16 +700,21 @@ class _SettingsPageState extends State<SettingsPage> {
             _buildDivider(isDark),
           ],
           // 登录会话自启（Windows 和 Linux）/ 开机广播（Android）
-          if (Platform.isWindows || Platform.isAndroid || Platform.isLinux) ...[
+          if (Platform.isWindows ||
+              Platform.isMacOS ||
+              Platform.isAndroid ||
+              Platform.isLinux) ...[
             _buildSettingItem(
               isDark,
               icon: Icons.play_circle_outline,
               title: Platform.isWindows ? '登录后启动托盘程序' : '开机自启',
               subtitle: Platform.isWindows
                   ? '用户登录 Windows 后启动界面和系统托盘'
-                  : Platform.isLinux
-                      ? '写入 ~/.config/autostart 实现开机自启'
-                      : '下次开机时自动启动应用',
+                  : Platform.isMacOS
+                      ? '开机按所选配置组网，登录后启动界面和菜单栏'
+                      : Platform.isLinux
+                          ? '写入 ~/.config/autostart 实现开机自启'
+                          : '下次开机时自动启动应用',
               trailing: Platform.isWindows
                   ? _buildGlowSwitch(
                       value: _autoStart,
@@ -717,6 +745,9 @@ class _SettingsPageState extends State<SettingsPage> {
                       onChanged: (value) async {
                         if (Platform.isLinux) {
                           await _setLinuxAutoStart(value);
+                        } else if (Platform.isMacOS) {
+                          await _macosStartupManager.setEnabled(value,
+                              silentStart: _silentStart);
                         }
                         await _dataPersistence.saveAutoStart(value);
                         setState(() {
@@ -734,7 +765,9 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             _buildDivider(isDark),
             if (widget.isProfessionalMode &&
-                (Platform.isWindows || Platform.isLinux)) ...[
+                (Platform.isWindows ||
+                    Platform.isMacOS ||
+                    Platform.isLinux)) ...[
               _buildSettingItem(
                 isDark,
                 icon: Icons.visibility_off,
@@ -753,6 +786,9 @@ class _SettingsPageState extends State<SettingsPage> {
                         await _setWindowsAutoStart(true, silentStart: value);
                       } else if (Platform.isLinux) {
                         await _setLinuxAutoStart(true);
+                      } else if (Platform.isMacOS) {
+                        await _macosStartupManager.setEnabled(true,
+                            silentStart: value);
                       }
                     }
                   },
@@ -761,13 +797,13 @@ class _SettingsPageState extends State<SettingsPage> {
               _buildDivider(isDark),
             ],
           ],
-          if (widget.isProfessionalMode &&
+          if ((widget.isProfessionalMode || Platform.isMacOS) &&
               !(Platform.isWindows && vntManager.systemServiceModeActive)) ...[
             _buildSettingItem(
               isDark,
               icon: Icons.autorenew,
               title: '自动连接',
-              subtitle: '启动时自动连接默认配置',
+              subtitle: _autoConnectAll ? '启动时自动连接全部配置中的服务器' : '启动时自动连接所选配置',
               trailing: _buildGlowSwitch(
                 value: _autoConnect,
                 onChanged: (value) async {
@@ -833,8 +869,9 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             _buildDivider(isDark),
           ],
-          if (widget.isProfessionalMode) _buildDefaultConfigSelector(isDark),
-          if (Platform.isWindows || Platform.isLinux) ...[
+          if (widget.isProfessionalMode || Platform.isMacOS)
+            _buildDefaultConfigSelector(isDark),
+          if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) ...[
             if (widget.isProfessionalMode || !AppVersion.updateEnabled)
               _buildDivider(isDark),
             _buildCloseBehaviorSelector(isDark),
@@ -983,7 +1020,7 @@ class _SettingsPageState extends State<SettingsPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '默认配置',
+                  Platform.isMacOS ? '自动连接配置' : '默认配置',
                   style: TextStyle(
                     fontSize: context.fontMedium,
                     fontWeight: FontWeight.w500,
@@ -993,7 +1030,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 ),
                 Text(
-                  '自动连接时使用的配置',
+                  Platform.isMacOS ? '可选择某个配置或全部配置' : '自动连接时使用的配置',
                   style: TextStyle(
                     fontSize: context.fontSmall,
                     color: isDark
@@ -1014,7 +1051,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 borderRadius: BorderRadius.circular(context.cardRadius),
               ),
               child: DropdownButton<String>(
-                value: _defaultKey.isNotEmpty ? _defaultKey : null,
+                value: _autoConnectAll
+                    ? _allConfigsKey
+                    : (_defaultKey.isNotEmpty ? _defaultKey : null),
                 underline: const SizedBox(),
                 dropdownColor: isDark
                     ? AppTheme.darkCardBackground
@@ -1026,36 +1065,48 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? AppTheme.darkTextPrimary
                       : AppTheme.lightTextPrimary,
                 ),
-                onChanged: (String? newValue) {
-                  if (newValue != null) {
-                    setState(() {
-                      _defaultKey = newValue;
-                    });
-                    _dataPersistence.saveDefaultKey(newValue);
-                    // 更新通知栏、磁贴、小组件显示最新配置
-                    VntAppCall.updateWidgetAndTile(false);
-                    // 更新系统托盘（默认配置变化）
-                    SystemTrayManager().updateMenu();
+                onChanged: (String? newValue) async {
+                  if (newValue == null) return;
+                  final all = newValue == _allConfigsKey;
+                  if (Platform.isMacOS) {
+                    await _dataPersistence.saveAutoConnectAll(all);
                   }
+                  if (!all) await _dataPersistence.saveDefaultKey(newValue);
+                  if (mounted) {
+                    setState(() {
+                      _autoConnectAll = all;
+                      if (!all) _defaultKey = newValue;
+                    });
+                  }
+                  VntAppCall.updateWidgetAndTile(false);
+                  await SystemTrayManager().updateMenu();
                 },
-                items: _configNames
-                    .asMap()
-                    .entries
-                    .map<DropdownMenuItem<String>>((entry) {
-                  final index = entry.key;
-                  final item = entry.value;
-                  // 只有当前项的key等于_defaultKey，且是第一个匹配的项时才显示勾
-                  final isSelected = item.$1 == _defaultKey &&
-                      _configNames.indexWhere((e) => e.$1 == _defaultKey) ==
-                          index;
-                  return DropdownMenuItem<String>(
-                    value: item.$1,
-                    child: Text(
-                      isSelected ? '✓ ${item.$2}' : item.$2,
-                      overflow: TextOverflow.ellipsis,
+                items: [
+                  if (Platform.isMacOS)
+                    DropdownMenuItem<String>(
+                      value: _allConfigsKey,
+                      child: Text(_autoConnectAll ? '✓ 全部配置' : '全部配置'),
                     ),
-                  );
-                }).toList(),
+                  ..._configNames
+                      .asMap()
+                      .entries
+                      .map<DropdownMenuItem<String>>((entry) {
+                    final index = entry.key;
+                    final item = entry.value;
+                    // 只有当前项的key等于_defaultKey，且是第一个匹配的项时才显示勾
+                    final isSelected = !_autoConnectAll &&
+                        item.$1 == _defaultKey &&
+                        _configNames.indexWhere((e) => e.$1 == _defaultKey) ==
+                            index;
+                    return DropdownMenuItem<String>(
+                      value: item.$1,
+                      child: Text(
+                        isSelected ? '✓ ${item.$2}' : item.$2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    );
+                  }),
+                ],
               ),
             )
           else
@@ -1098,7 +1149,7 @@ class _SettingsPageState extends State<SettingsPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '关闭按钮默认动作',
+                  '默认关闭行为',
                   style: TextStyle(
                     fontSize: context.fontMedium,
                     fontWeight: FontWeight.w500,
@@ -1151,7 +1202,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 if (mounted) {
                   showTopToast(
                     context,
-                    '关闭按钮默认动作已设置为${newValue.label}',
+                    '默认关闭行为已设置为${newValue.label}',
                     isSuccess: true,
                   );
                 }

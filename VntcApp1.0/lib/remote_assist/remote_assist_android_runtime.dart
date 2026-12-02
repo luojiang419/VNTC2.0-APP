@@ -1,12 +1,17 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' as hbb_common;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/main.dart' as hbb_main;
 import 'package:flutter_hbb/mobile/pages/server_page.dart'
     show androidChannelInit;
 import 'package:flutter_hbb/models/platform_model.dart' as hbb_platform;
+import 'package:flutter_hbb/models/server_model.dart' as hbb_server;
+import 'package:vnt_app/app_navigation.dart';
+import 'package:vnt_app/vnt/vnt_manager.dart';
+import 'package:vnt_app/widgets/mobile_a_surface.dart';
 
 import 'remote_assist_android_bridge.dart';
 import 'remote_assist_constants.dart';
@@ -36,6 +41,7 @@ class RemoteAssistAndroidRuntime {
         }
         await hbb_main.initEnv(kAppTypeMain);
         androidChannelInit();
+        hbb_common.gFFI.serverModel.androidLoginPrompt = _showIncomingPrompt;
         hbb_platform.platformFFI.syncAndroidServiceAppDirConfigPath();
         await hbb_common.gFFI.invokeMethod('check_service');
         completer.complete();
@@ -46,6 +52,73 @@ class RemoteAssistAndroidRuntime {
     }();
 
     return completer.future;
+  }
+
+  bool _showIncomingPrompt(hbb_server.Client client) {
+    final context = appNavigatorKey.currentContext;
+    final model = hbb_common.gFFI.serverModel;
+    if (context == null ||
+        client.isFileTransfer ||
+        client.isTerminal ||
+        client.isViewCamera ||
+        client.portForward.isNotEmpty ||
+        model.approveMode == 'password') {
+      return false;
+    }
+    unawaited(_handleIncomingPrompt(context, model, client));
+    return true;
+  }
+
+  Future<void> _handleIncomingPrompt(BuildContext context,
+      hbb_server.ServerModel model, hbb_server.Client client) async {
+    bool pending() => model.clients.any((item) =>
+        item.id == client.id && !item.authorized && !item.disconnected);
+    final peerId = client.peerId;
+    final knownGroups = {
+      for (final connection in vntManager.map.values)
+        if (connection.peerDeviceList().any((peer) => peer.virtualIp == peerId))
+          connection.getNetConfig()?.configName,
+    }.whereType<String>().join('、');
+    final answer = await showMobileASheet<bool>(
+      context,
+      builder: (sheetContext) => ListenableBuilder(
+          listenable: model,
+          builder: (context, _) {
+            if (!pending()) {
+              final route = ModalRoute.of(sheetContext)!;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (route.isActive) route.navigator!.removeRoute(route);
+              });
+              return const SizedBox.shrink();
+            }
+            return MobileASheet(
+              title: '收到远程协助请求',
+              footer: Row(children: [
+                Expanded(
+                    child: OutlinedButton(
+                        onPressed: () => Navigator.pop(sheetContext, false),
+                        child: const Text('拒绝'))),
+                const SizedBox(width: 8),
+                Expanded(
+                    child: FilledButton(
+                        onPressed: () => Navigator.pop(sheetContext, true),
+                        child: const Text('接受协助'))),
+              ]),
+              child: ListView(shrinkWrap: true, children: [
+                ListTile(
+                    title: const Text('请求设备'),
+                    subtitle: Text(client.name.isEmpty ? peerId : client.name)),
+                if (knownGroups.isNotEmpty)
+                  ListTile(
+                      title: const Text('所属组网'), subtitle: Text(knownGroups)),
+              ]),
+            );
+          }),
+    );
+    if (pending()) {
+      model.sendLoginResponse(
+          client, answer == true && model.approveMode != 'password');
+    }
   }
 
   Future<void> refreshState() async {

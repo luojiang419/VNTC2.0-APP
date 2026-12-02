@@ -9,6 +9,10 @@ import 'utils/toast_utils.dart';
 import 'utils/responsive_utils.dart';
 import 'theme/app_theme.dart';
 import 'vnt/virtual_network_adapter_manager.dart';
+import 'theme/app_theme_tokens.dart';
+import 'widgets/mobile_a_surface.dart';
+
+part 'pages/mobile_server_form.dart';
 
 String allowWgToRadioValue(bool allowWg) {
   return allowWg ? 'TRUE' : 'FALSE';
@@ -21,7 +25,9 @@ bool allowWgFromRadioValue(String value) {
 class NetworkConfigInputPage extends StatefulWidget {
   final NetworkConfig? config;
 
-  const NetworkConfigInputPage({super.key, this.config});
+  final bool mobileA;
+
+  const NetworkConfigInputPage({super.key, this.config, this.mobileA = false});
   @override
   State<NetworkConfigInputPage> createState() => _NetworkConfigInputPageState();
 }
@@ -37,7 +43,11 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
   final _virtualIPv4Controller = TextEditingController();
   final _localDevController = TextEditingController();
   final _serverAddressController = TextEditingController();
+  final _backupServers = <TextEditingController>[];
   final _stunServers = <TextEditingController>[];
+  final _tcpStunServers = <TextEditingController>[];
+  final _certificateController = TextEditingController(text: 'skip');
+  final _tunnelPortController = TextEditingController();
   final _inIps = <TextEditingController>[];
   final _outIps = <TextEditingController>[];
   final _portMappings = <TextEditingController>[];
@@ -50,6 +60,9 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
   final _simulatedPacketLossRateController = TextEditingController();
   final _simulatedLatencyController = TextEditingController();
   late final String _itemKey;
+  String _mobileProtocol = 'quic://';
+  String _mobileCertificate = 'skip';
+  String _mobileFingerprint = '';
 
   String _isServerEncrypted = 'CLOSE';
   bool _isPasswordVisible = false;
@@ -66,6 +79,10 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
   bool _p2pSelected = true;
   String _allowWg = 'FALSE';
   bool _disableRelay = false;
+  bool _rtx = false;
+  bool _fec = false;
+  bool _noTun = false;
+  bool _allowMapping = false;
 
   String _compressionMethod = 'none'; // 默认不压缩
   int _compressionLevel = 3; // 默认压缩级别
@@ -83,6 +100,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
     } else {
       _loadDefault();
     }
+    if (widget.mobileA) _loadMobileForm();
     final existingAdapterName =
         widget.config?.virtualNetworkCardName.trim() ?? '';
     _virtualNetworkCardNameController.text = existingAdapterName.isEmpty
@@ -90,6 +108,12 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
         : existingAdapterName;
     if (_stunServers.isEmpty) {
       _stunServers.add(TextEditingController());
+    }
+    if (_backupServers.isEmpty) {
+      _backupServers.add(TextEditingController());
+    }
+    if (_tcpStunServers.isEmpty) {
+      _tcpStunServers.add(TextEditingController());
     }
     if (_inIps.isEmpty) {
       _inIps.add(TextEditingController());
@@ -108,6 +132,39 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
     }
   }
 
+  @override
+  void dispose() {
+    for (final controller in [
+      _nameController,
+      _groupNumberController,
+      _deviceNameController,
+      _virtualIPv4Controller,
+      _localDevController,
+      _serverAddressController,
+      ..._backupServers,
+      ..._stunServers,
+      ..._tcpStunServers,
+      _certificateController,
+      _tunnelPortController,
+      ..._inIps,
+      ..._outIps,
+      ..._portMappings,
+      _groupPasswordController,
+      ..._dnsControllers,
+      _deviceIDController,
+      _virtualNetworkCardNameController,
+      _mtuController,
+      ..._portGroupControllers,
+      _simulatedPacketLossRateController,
+      _simulatedLatencyController,
+    ]) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  void _updateMobileForm(VoidCallback update) => setState(update);
+
   void _loadDefault() {
     _stunServers.add(TextEditingController(text: "stun.miwifi.com"));
     _stunServers.add(TextEditingController(text: "stun.chat.bilibili.com"));
@@ -124,10 +181,23 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
     _groupNumberController.text = config.token;
     _deviceNameController.text = config.deviceName;
     _virtualIPv4Controller.text = config.virtualIPv4;
-    _serverAddressController.text = config.serverAddress;
-    for (String stunServer in config.stunServers) {
+    _serverAddressController.text = config.primaryServerAddress;
+    for (final address in config.effectiveServerList.skip(1)) {
+      _backupServers.add(TextEditingController(text: address));
+    }
+    for (String stunServer in config.effectiveUdpStun) {
       _stunServers.add(TextEditingController(text: stunServer));
     }
+    for (final stunServer in config.effectiveTcpStun) {
+      _tcpStunServers.add(TextEditingController(text: stunServer));
+    }
+    _certificateController.text = config.effectiveCertMode;
+    _tunnelPortController.text =
+        config.tunnelPort > 0 ? config.tunnelPort.toString() : '';
+    _rtx = config.rtx;
+    _fec = config.fec;
+    _noTun = config.noTun;
+    _allowMapping = config.allowMapping;
     for (String inIp in config.inIps) {
       _inIps.add(TextEditingController(text: inIp));
     }
@@ -146,7 +216,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
     _encryptionAlgorithm = config.encryptionAlgorithm;
     _deviceIDController.text = config.deviceID;
     _virtualNetworkCardNameController.text = config.virtualNetworkCardName;
-    _mtuController.text = config.mtu.toString();
+    _mtuController.text = config.mtu > 0 ? config.mtu.toString() : '';
     for (int portGroup in config.ports) {
       _portGroupControllers
           .add(TextEditingController(text: portGroup.toString()));
@@ -159,11 +229,10 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
     _simulatedLatencyController.text = config.simulatedLatency.toString();
     _ipv4Selected = config.punchModel == 'ipv4' || config.punchModel == 'all';
     _ipv6Selected = config.punchModel == 'ipv6' || config.punchModel == 'all';
-    _relaySelected =
-        config.useChannelType == 'relay' || config.useChannelType == 'all';
-    _p2pSelected =
-        config.useChannelType == 'p2p' || config.useChannelType == 'all';
-    if (config.compressor == 'lz4') {
+    final channel = config.coreUseChannelType;
+    _relaySelected = channel == 'relay' || channel == 'all';
+    _p2pSelected = channel == 'p2p' || channel == 'all';
+    if (config.coreCompressor == 'lz4') {
       _compressionMethod = 'lz4';
     } else if (config.compressor.startsWith('zstd')) {
       var arr = config.compressor.split(',');
@@ -177,12 +246,13 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
     _disableRelay = config.disableRelay;
     setState(() {
       _routingMode = config.firstLatency ? 'LOW_LATENCY' : 'P2P';
-      _builtInIpProxy = config.noInIpProxy ? 'CLOSE' : 'OPEN';
+      _builtInIpProxy = config.coreNoProxy ? 'CLOSE' : 'OPEN';
     });
   }
 
   Future<void> getDeviceUniqueId() async {
     String uniqueId = await DataPersistence().loadUniqueId();
+    if (!mounted || _deviceIDController.text.isNotEmpty) return;
     setState(() {
       _deviceIDController.text = uniqueId;
     });
@@ -190,6 +260,17 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
 
   void _submitForm() {
     if (_formKey.currentState!.validate()) {
+      _formKey.currentState!.save();
+      final serverAddress = widget.mobileA
+          ? _mobileServerAddress(_serverAddressController.text)
+          : normalizeServerAddressInput(_serverAddressController.text);
+      if (widget.mobileA) {
+        _communicationMethod =
+            normalizeCommunicationMethod('QUIC', serverAddress);
+        _certificateController.text = _mobileCertificate == 'finger'
+            ? 'finger:$_mobileFingerprint'
+            : _mobileCertificate;
+      }
       var name = _nameController.text.trim();
       var groupNumber = _groupNumberController.text.trim();
       if (name.isEmpty) {
@@ -202,15 +283,27 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
       NetworkConfig config = NetworkConfig(
         itemKey: _itemKey,
         configName: name,
-        token: _groupNumberController.text,
+        token: widget.mobileA && groupNumber.isEmpty
+            ? widget.config!.token
+            : _groupNumberController.text,
         deviceName: _deviceNameController.text,
         virtualIPv4: _virtualIPv4Controller.text,
-        serverAddress: normalizeServerAddressInput(
-          _serverAddressController.text,
-        ),
+        serverAddress: serverAddress,
+        serverList: [
+          serverAddress,
+          ..._backupServers
+              .map((controller) => widget.mobileA
+                  ? _mobileServerAddress(controller.text)
+                  : normalizeServerAddressInput(controller.text))
+              .where((address) => address.isNotEmpty),
+        ],
         stunServers: _stunServers
             .map((controller) => controller.text)
             .where((text) => text.isNotEmpty)
+            .toList(),
+        tcpStun: _tcpStunServers
+            .map((controller) => controller.text.trim())
+            .where((address) => address.isNotEmpty)
             .toList(),
         inIps: _inIps
             .map((controller) => controller.text)
@@ -231,7 +324,18 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
         encryptionAlgorithm: _encryptionAlgorithm,
         deviceID: _deviceIDController.text,
         virtualNetworkCardName: _virtualNetworkCardNameController.text,
-        mtu: int.tryParse(_mtuController.text) ?? 1410,
+        certMode: _certificateController.text.trim(),
+        ctrlPort: widget.config?.ctrlPort ?? 21233,
+        rtx: _rtx,
+        fec: _fec,
+        noTun: _noTun,
+        noNat: _builtInIpProxy == 'CLOSE',
+        noPunch: _relaySelected && !_p2pSelected,
+        allowMapping: _allowMapping,
+        tunnelPort: int.tryParse(_tunnelPortController.text.trim()) ?? 0,
+        localIpv4: widget.config?.localIpv4 ?? '',
+        updatedAt: widget.config?.updatedAt ?? '',
+        mtu: int.tryParse(_mtuController.text) ?? 0,
         ports: _portGroupControllers
             .map((controller) => controller.text)
             .where((text) => text.isNotEmpty)
@@ -262,6 +366,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
       );
       Navigator.pop(context, config);
     } else {
+      if (widget.mobileA) setState(() => _isMoreParametersVisible = true);
       showTopToast(context, '参数校验失败,请检查标红参数', isSuccess: false);
     }
   }
@@ -282,6 +387,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.mobileA) return _buildMobileServerForm();
     final primaryColor = Theme.of(context).primaryColor;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
@@ -416,7 +522,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
                   labelText: '服务器地址',
                   tooltipMessage:
                       '(直接填写 IP:端口或域名:端口即可，默认使用 QUIC；也支持 quic://、tcp://、wss://、dynamic:// 等前缀)',
-                  maxLength: 64,
+                  maxLength: 160,
                   validator: (value) {
                     if (value == null || value.isEmpty) {
                       return '地址不能为空';
@@ -554,26 +660,9 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
                 _buildDynamicTooltipFields(
                   '端口映射',
                   _portMappings,
-                  '示例：tcp:0.0.0.0:80-10.26.0.10:80',
-                  48,
-                  (value) {
-                    final regex =
-                        RegExp(r'^(tcp|udp):[^:]+:(\d{1,5})-[^:]+:(\d{1,5})$');
-                    final match = regex.firstMatch(value);
-
-                    if (match != null) {
-                      final int port1 = int.parse(match.group(2)!);
-                      final int port2 = int.parse(match.group(3)!);
-
-                      if ((port1 >= 1 && port1 <= 65535) &&
-                          (port2 >= 1 && port2 <= 65535)) {
-                        return null;
-                      } else {
-                        throw const FormatException("端口取值1~65535");
-                      }
-                    }
-                    throw const FormatException("格式错误");
-                  },
+                  '示例：tcp://127.0.0.1:8080-10.26.0.3-192.168.50.10:80',
+                  256,
+                  validateVntPortMapping,
                 ),
                 const SizedBox(height: 20),
                 _buildSectionTitle('传输安全'),
@@ -640,8 +729,76 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
                 _buildSectionTitle('更多参数'),
                 Visibility(
                   visible: _isMoreParametersVisible,
+                  maintainState: true,
                   child: Column(
                     children: [
+                      _buildDynamicFields(
+                        '备用服务器',
+                        _backupServers,
+                        _addController,
+                        _removeController,
+                        maxLength: 160,
+                        validator: (value) {
+                          final unsupported =
+                              unsupportedServerAddressScheme(value ?? '');
+                          return unsupported == null
+                              ? null
+                              : '不支持 $unsupported:// 协议';
+                        },
+                      ),
+                      _buildTextFormField(
+                        _certificateController,
+                        '证书校验（skip / standard / finger:SHA-256）',
+                        72,
+                        (value) {
+                          final mode = value?.trim() ?? '';
+                          return mode == 'skip' ||
+                                  mode == 'standard' ||
+                                  RegExp(r'^finger:[0-9a-fA-F]{64}$')
+                                      .hasMatch(mode)
+                              ? null
+                              : '请输入 skip、standard 或 64 位证书指纹';
+                        },
+                      ),
+                      _buildTextFormField(
+                        _tunnelPortController,
+                        '隧道监听端口（留空自动选择）',
+                        5,
+                        (value) {
+                          if (value == null || value.trim().isEmpty) {
+                            return null;
+                          }
+                          final port = int.tryParse(value);
+                          return port != null && port >= 1 && port <= 65535
+                              ? null
+                              : '请输入 1 到 65535 的端口';
+                        },
+                        TextInputType.number,
+                      ),
+                      CheckboxListTile(
+                        title: const Text('重传（RTX）'),
+                        value: _rtx,
+                        onChanged: (value) =>
+                            setState(() => _rtx = value ?? false),
+                      ),
+                      CheckboxListTile(
+                        title: const Text('前向纠错（FEC）'),
+                        value: _fec,
+                        onChanged: (value) =>
+                            setState(() => _fec = value ?? false),
+                      ),
+                      CheckboxListTile(
+                        title: const Text('无虚拟网卡模式'),
+                        value: _noTun,
+                        onChanged: (value) =>
+                            setState(() => _noTun = value ?? false),
+                      ),
+                      CheckboxListTile(
+                        title: const Text('允许对端使用本机端口映射'),
+                        value: _allowMapping,
+                        onChanged: (value) =>
+                            setState(() => _allowMapping = value ?? false),
+                      ),
                       _buildTextFormField(
                         _deviceIDController,
                         '设备ID',
@@ -700,9 +857,9 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
                           if (value == null || value.isEmpty) {
                             return null;
                           }
-                          final n = num.tryParse(value);
-                          if (n == null || n <= 0) {
-                            return '请输入有效的正整数';
+                          final n = int.tryParse(value);
+                          if (n == null || n <= 0 || n > 1500) {
+                            return '请输入 1 到 1500 的整数';
                           }
                           return null;
                         },
@@ -818,10 +975,18 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
                       ),
                       const SizedBox(height: 16),
                       _buildDynamicFields(
-                        'stun服务器',
+                        'UDP STUN 服务器',
                         _stunServers,
                         _addController,
                         _removeController,
+                        maxLength: 160,
+                      ),
+                      _buildDynamicFields(
+                        'TCP STUN 服务器',
+                        _tcpStunServers,
+                        _addController,
+                        _removeController,
+                        maxLength: 160,
                       ),
                     ],
                   ),
@@ -974,6 +1139,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
     Function(int, List<TextEditingController>) removeController, {
     TextInputType? keyboardType,
     String? Function(String?)? validator,
+    int maxLength = 32,
   }) {
     return Column(
       children: [
@@ -987,7 +1153,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
                   controller: controller,
                   decoration: InputDecoration(
                       labelText: '$label${index == 0 ? '' : ' ---$index'}'),
-                  maxLength: 32,
+                  maxLength: maxLength,
                   keyboardType: keyboardType,
                   validator: validator,
                 ),
@@ -1237,6 +1403,36 @@ String normalizeServerAddressInput(String input) {
     return address;
   }
   return 'quic://$address';
+}
+
+void validateVntPortMapping(String input) {
+  final value = input.trim();
+  final current = RegExp(
+    r'^(?:tcp|udp)://(\[[^\]]+\]|[^:\s]+):(\d+)-([^:\s]+)-(\[[^\]]+\]|[^:\s]+):(\d+)$',
+  ).firstMatch(value);
+  final legacy = RegExp(
+    r'^(?:tcp|udp):(\[[^\]]+\]|[^:\s]+):(\d+)-([^:\s]+):(\d+)$',
+  ).firstMatch(value);
+  final match = current ?? legacy;
+  if (match != null) {
+    final listen = match.group(1)!;
+    final listenIp = listen.startsWith('[')
+        ? listen.substring(1, listen.length - 1)
+        : listen;
+    final listenPort = int.tryParse(match.group(2)!);
+    final targetPort = int.tryParse(match.group(match.groupCount)!);
+    if (InternetAddress.tryParse(listenIp) != null &&
+        Ipv4Addr.tryParse(match.group(3)!) != null &&
+        listenPort != null &&
+        listenPort >= 0 &&
+        listenPort <= 65535 &&
+        targetPort != null &&
+        targetPort >= 1 &&
+        targetPort <= 65535) {
+      return;
+    }
+  }
+  throw const FormatException('端口映射地址或端口格式错误');
 }
 
 String? unsupportedServerAddressScheme(String input) {

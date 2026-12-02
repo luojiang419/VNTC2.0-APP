@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:vnt_app/theme/app_theme.dart';
 import 'package:vnt_app/theme/app_theme_tokens.dart';
+import 'package:vnt_app/widgets/mobile_a_surface.dart';
+import 'package:vnt_app/widgets/mobile_route_badge.dart';
 import 'package:vnt_app/vnt/vnt_manager.dart';
 import 'package:vnt_app/data_persistence.dart';
 import 'package:vnt_app/network_config.dart';
@@ -14,11 +16,14 @@ import 'package:vnt_app/widgets/app_glow_surface.dart';
 import 'package:vnt_app/widgets/dashboard_config_panel.dart';
 import 'package:fl_chart/fl_chart.dart';
 
+part 'mobile_dashboard_layout.dart';
+
 /// 仪表盘页面
 class DashboardPage extends StatefulWidget {
   final Future<void> Function()? onEditDefaultConfig;
   final Future<NetworkConfig?> Function(NetworkConfig config)? onEditConfig;
   final VoidCallback? onNavigateToSettings;
+  final Widget? mobileOptions;
   final Future<void> Function()? onCreateConfig;
   final Future<void> Function()? onImportConfig;
   final ValueChanged<bool>? onProfessionalModeChanged;
@@ -30,6 +35,7 @@ class DashboardPage extends StatefulWidget {
   final Future<DashboardBatchConnectResult> Function(
       List<NetworkConfig> configs)? onConnectAll;
   final VoidCallback? onConfigsChanged;
+  final Future<void> Function(NetworkConfig config)? onExportConfig;
   final int configRevision;
   final bool isProfessionalMode;
 
@@ -38,6 +44,7 @@ class DashboardPage extends StatefulWidget {
     this.onEditDefaultConfig,
     this.onEditConfig,
     this.onNavigateToSettings,
+    this.mobileOptions,
     this.onCreateConfig,
     this.onImportConfig,
     this.onProfessionalModeChanged,
@@ -48,6 +55,7 @@ class DashboardPage extends StatefulWidget {
     this.isConfigConnected,
     this.onConnectAll,
     this.onConfigsChanged,
+    this.onExportConfig,
     this.configRevision = 0,
     this.isProfessionalMode = false,
   });
@@ -57,7 +65,16 @@ class DashboardPage extends StatefulWidget {
 }
 
 class _DashboardPageState extends State<DashboardPage> {
+  final _mobileConnectionKey = GlobalKey();
+  final _mobileGroupsKey = GlobalKey();
   Timer? _timer;
+  bool get _mobile => Platform.isAndroid || Platform.isIOS;
+  final _mobileSpeedSamples = <({double up, double down})>[];
+  final _mobileTrafficCounters = <String, ({double up, double down})>{};
+  var _mobileDelays = <String, int>{};
+  double _mobileSessionUp = 0;
+  double _mobileSessionDown = 0;
+  DateTime? _mobileLastSample;
   int _connectionCount = 0;
   int _deviceCount = 0;
   String _totalUpStream = '0B';
@@ -139,8 +156,7 @@ class _DashboardPageState extends State<DashboardPage> {
     vntManager.addConnectionListener(_handleConnectionChanged);
     _loadDefaultConfig();
     _updateStats();
-    // 每2秒更新一次数据
-    _timer = Timer.periodic(const Duration(seconds: 2), (_) {
+    _timer = Timer.periodic(Duration(seconds: _mobile ? 1 : 2), (_) {
       _updateStats();
       // 定期检查默认配置是否有变化
       _checkDefaultConfigChange();
@@ -326,6 +342,20 @@ class _DashboardPageState extends State<DashboardPage> {
     DashboardBatchConnectResult result,
   ) async {
     final tokens = context.themeTokens;
+    if (_mobile) {
+      await showMobileASheet<void>(context,
+          builder: (_) => MobileASheet(
+                title: '批量连接结果',
+                child: ListView(shrinkWrap: true, children: [
+                  Text(result.summary),
+                  if (result.platformLimited) const Text('当前连接模式一次只处理一个配置。'),
+                  for (final entry in result.failures.entries)
+                    ListTile(
+                        title: Text(entry.key), subtitle: Text(entry.value)),
+                ]),
+              ));
+      return;
+    }
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -341,7 +371,7 @@ class _DashboardPageState extends State<DashboardPage> {
               if (result.platformLimited) ...[
                 SizedBox(height: context.spacingSmall),
                 const Text(
-                  'Android / iOS 受系统单 VPN 通道限制，本次只处理一个配置。',
+                  '当前连接模式一次只处理一个配置。',
                 ),
               ],
               if (result.failures.isNotEmpty) ...[
@@ -403,9 +433,11 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Future<void> _showConfigPanel() async {
-    final action = await showDialog<DashboardConfigPanelAction>(
-      context: context,
-      builder: (dialogContext) => DashboardConfigPanel(
+    final mobile = _mobile;
+    DashboardConfigPanelAction? action;
+    do {
+      if (!mounted) return;
+      final panel = DashboardConfigPanel(
         configs: _configs,
         supportsMultipleConnections: vntManager.supportMultiple(),
         onConnect: widget.onConnectConfig ??
@@ -419,21 +451,26 @@ class _DashboardPageState extends State<DashboardPage> {
         onEdit: _editConfig,
         onReorder: _persistConfigOrder,
         isConnected: _isConfigConnected,
-      ),
-    );
-    switch (action) {
-      case DashboardConfigPanelAction.create:
-        await widget.onCreateConfig?.call();
-        break;
-      case DashboardConfigPanelAction.import:
-        await widget.onImportConfig?.call();
-        break;
-      case null:
-        break;
-    }
-    if (mounted) {
-      await _loadDefaultConfig();
-    }
+        onExport: widget.onExportConfig,
+        mobileLayout: mobile,
+        mobileGroupsAnchored: mobile && !widget.isProfessionalMode,
+      );
+      action = mobile
+          ? await _openMobileGroups(panel)
+          : await showDialog<DashboardConfigPanelAction>(
+              context: context,
+              builder: (_) => panel,
+            );
+      switch (action) {
+        case DashboardConfigPanelAction.create:
+          await widget.onCreateConfig?.call();
+        case DashboardConfigPanelAction.import:
+          await widget.onImportConfig?.call();
+        case null:
+          break;
+      }
+      if (mounted) await _loadDefaultConfig();
+    } while (mounted && mobile && action == DashboardConfigPanelAction.import);
   }
 
   void _updateStats() {
@@ -500,6 +537,8 @@ class _DashboardPageState extends State<DashboardPage> {
       }
     }
 
+    final mobileTraffic = <String, ({double up, double down})>{};
+    final mobileDelays = <String, int>{};
     for (final entry in activeEntries) {
       final vntBox = entry.value;
       final devices = vntBox.peerDeviceList();
@@ -520,62 +559,67 @@ class _DashboardPageState extends State<DashboardPage> {
       double currentUpBytes = _parseTrafficToBytes(upStream);
       double currentDownBytes = _parseTrafficToBytes(downStream);
 
-      // 计算速率（当前流量 - 上次流量）/ 时间间隔
-      // 时间间隔是2秒（定时器周期）
-      if (!_isFirstUpdate) {
-        double upSpeed = (currentUpBytes - _lastUpBytes) / 2.0; // 字节/秒
-        double downSpeed = (currentDownBytes - _lastDownBytes) / 2.0;
-
-        // 如果速率为负（可能是重启或重置），设为0
-        if (upSpeed < 0) upSpeed = 0;
-        if (downSpeed < 0) downSpeed = 0;
-
-        // 添加到历史记录（保持最近100个数据点）
-        _uploadSpeedHistory.add(upSpeed);
-        _downloadSpeedHistory.add(downSpeed);
-
-        if (_uploadSpeedHistory.length > 100) {
-          _uploadSpeedHistory.removeAt(0);
-        }
-        if (_downloadSpeedHistory.length > 100) {
-          _downloadSpeedHistory.removeAt(0);
-        }
-
-        // 更新当前速率显示
-        currentUpSpeed = _formatSpeed(upSpeed);
-        currentDownSpeed = _formatSpeed(downSpeed);
-
-        // 更新峰值速度
-        if (upSpeed > _peakUpSpeed) {
-          _peakUpSpeed = upSpeed;
-        }
-        if (downSpeed > _peakDownSpeed) {
-          _peakDownSpeed = downSpeed;
-        }
-
-        // 累计速度用于计算平均值
-        _totalUpSpeed += upSpeed;
-        _totalDownSpeed += downSpeed;
-        _speedSampleCount++;
-
-        // 计算平均速度
-        _avgUpSpeed = _totalUpSpeed / _speedSampleCount;
-        _avgDownSpeed = _totalDownSpeed / _speedSampleCount;
-
-        // 计算最大速率（用于图表Y轴）
-        if (_uploadSpeedHistory.isNotEmpty) {
-          maxUpSpeed = _uploadSpeedHistory.reduce((a, b) => a > b ? a : b);
-        }
-        if (_downloadSpeedHistory.isNotEmpty) {
-          maxDownSpeed = _downloadSpeedHistory.reduce((a, b) => a > b ? a : b);
-        }
+      if (_mobile) {
+        mobileTraffic[entry.key] = (up: currentUpBytes, down: currentDownBytes);
       } else {
-        _isFirstUpdate = false;
-      }
+        // 计算速率（当前流量 - 上次流量）/ 时间间隔
+        // 时间间隔是2秒（定时器周期）
+        if (!_isFirstUpdate) {
+          double upSpeed = (currentUpBytes - _lastUpBytes) / 2.0; // 字节/秒
+          double downSpeed = (currentDownBytes - _lastDownBytes) / 2.0;
 
-      // 保存当前流量值，用于下次计算速率
-      _lastUpBytes = currentUpBytes;
-      _lastDownBytes = currentDownBytes;
+          // 如果速率为负（可能是重启或重置），设为0
+          if (upSpeed < 0) upSpeed = 0;
+          if (downSpeed < 0) downSpeed = 0;
+
+          // 添加到历史记录（保持最近100个数据点）
+          _uploadSpeedHistory.add(upSpeed);
+          _downloadSpeedHistory.add(downSpeed);
+
+          if (_uploadSpeedHistory.length > 100) {
+            _uploadSpeedHistory.removeAt(0);
+          }
+          if (_downloadSpeedHistory.length > 100) {
+            _downloadSpeedHistory.removeAt(0);
+          }
+
+          // 更新当前速率显示
+          currentUpSpeed = _formatSpeed(upSpeed);
+          currentDownSpeed = _formatSpeed(downSpeed);
+
+          // 更新峰值速度
+          if (upSpeed > _peakUpSpeed) {
+            _peakUpSpeed = upSpeed;
+          }
+          if (downSpeed > _peakDownSpeed) {
+            _peakDownSpeed = downSpeed;
+          }
+
+          // 累计速度用于计算平均值
+          _totalUpSpeed += upSpeed;
+          _totalDownSpeed += downSpeed;
+          _speedSampleCount++;
+
+          // 计算平均速度
+          _avgUpSpeed = _totalUpSpeed / _speedSampleCount;
+          _avgDownSpeed = _totalDownSpeed / _speedSampleCount;
+
+          // 计算最大速率（用于图表Y轴）
+          if (_uploadSpeedHistory.isNotEmpty) {
+            maxUpSpeed = _uploadSpeedHistory.reduce((a, b) => a > b ? a : b);
+          }
+          if (_downloadSpeedHistory.isNotEmpty) {
+            maxDownSpeed =
+                _downloadSpeedHistory.reduce((a, b) => a > b ? a : b);
+          }
+        } else {
+          _isFirstUpdate = false;
+        }
+
+        // 保存当前流量值，用于下次计算速率
+        _lastUpBytes = currentUpBytes;
+        _lastDownBytes = currentDownBytes;
+      }
 
       // 获取配置名
       final config = vntBox.getNetConfig();
@@ -633,6 +677,14 @@ class _DashboardPageState extends State<DashboardPage> {
       final onlinePeerRts = devices
           .where((device) => _isDeviceOnline(device.status))
           .map((device) => vntBox.route(device.virtualIp)?.rt);
+      if (_mobile) {
+        final validDelays = [...onlinePeerRts, gatewayRoute?.rt]
+            .whereType<int>()
+            .where((delay) => delay > 0 && delay < 9999);
+        if (validDelays.isNotEmpty) {
+          mobileDelays[entry.key] = validDelays.reduce((a, b) => a < b ? a : b);
+        }
+      }
       final acceptedSample = _packetLossWindow.record(
         networkConnectivitySampleFromRoutes(
           onlinePeerRts: onlinePeerRts,
@@ -644,6 +696,51 @@ class _DashboardPageState extends State<DashboardPage> {
         if (_pingHistory.length > 100) {
           _pingHistory.removeAt(0);
         }
+      }
+    }
+
+    if (_mobile) {
+      _mobileDelays = mobileDelays;
+      if (mobileTraffic.isEmpty) {
+        _mobileTrafficCounters.clear();
+        if (_mobileSpeedSamples.isNotEmpty &&
+            (_mobileSpeedSamples.last.up != 0 ||
+                _mobileSpeedSamples.last.down != 0)) {
+          _mobileSpeedSamples.add((up: 0, down: 0));
+        }
+        _mobileLastSample = null;
+      } else {
+        final now = DateTime.now();
+        final elapsedMs = _mobileLastSample == null
+            ? 1000
+            : now.difference(_mobileLastSample!).inMilliseconds;
+        if (elapsedMs >= 950) {
+          var upBytes = 0.0;
+          var downBytes = 0.0;
+          for (final entry in mobileTraffic.entries) {
+            final previous = _mobileTrafficCounters[entry.key];
+            if (previous != null) {
+              final up = entry.value.up - previous.up;
+              final down = entry.value.down - previous.down;
+              if (up > 0) upBytes += up;
+              if (down > 0) downBytes += down;
+            }
+          }
+          _mobileSessionUp += upBytes;
+          _mobileSessionDown += downBytes;
+          _mobileTrafficCounters
+            ..clear()
+            ..addAll(mobileTraffic);
+          _mobileLastSample = now;
+          _mobileSpeedSamples.add((
+            up: upBytes * 1000 / elapsedMs,
+            down: downBytes * 1000 / elapsedMs
+          ));
+          if (_mobileSpeedSamples.length > 300) _mobileSpeedSamples.removeAt(0);
+        }
+        currentUpSpeed = _formatSpeed(_mobileSpeedSamples.lastOrNull?.up ?? 0);
+        currentDownSpeed =
+            _formatSpeed(_mobileSpeedSamples.lastOrNull?.down ?? 0);
       }
     }
 
@@ -760,6 +857,13 @@ class _DashboardPageState extends State<DashboardPage> {
       );
     }
 
+    if (Platform.isAndroid || Platform.isIOS) {
+      return Scaffold(
+        backgroundColor: context.canvasBackground,
+        body: SafeArea(child: _buildMobileDashboard(isDark)),
+      );
+    }
+
     if (!widget.isProfessionalMode && _configs.isEmpty) {
       return Scaffold(
         backgroundColor: context.canvasBackground,
@@ -847,7 +951,7 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   /// 常规模式桌面布局：速度卡占据主区域，质量和流量卡在右侧上下排列。
-  /// 使用 SliverFillRemaining 消化默认窗口的剩余高度，避免页面底部大块空白。
+  /// 直接给图表分配剩余高度，避免测量依赖 LayoutBuilder 的图表固有尺寸。
   Widget _buildRegularCompactDashboard(
     bool isDark,
     bool hasConnection,
@@ -876,45 +980,55 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
             SliverToBoxAdapter(child: SizedBox(height: sectionGap)),
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Row(
-                key: const ValueKey('regular-dashboard-bento-grid'),
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    flex: 5,
-                    child: _buildSpeedCard(
-                      isDark,
-                      compact: true,
-                      fillHeight: true,
-                    ),
-                  ),
-                  SizedBox(width: cardGap),
-                  Expanded(
-                    flex: 3,
-                    child: Column(
+            SliverLayoutBuilder(
+              builder: (context, constraints) {
+                final remainingHeight = constraints.viewportMainAxisExtent -
+                    constraints.precedingScrollExtent;
+                return SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: remainingHeight
+                        .clamp(context.spacing(260), double.infinity)
+                        .toDouble(),
+                    child: Row(
+                      key: const ValueKey('regular-dashboard-bento-grid'),
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Expanded(
-                          child: _buildQualityCard(
+                          flex: 5,
+                          child: _buildSpeedCard(
                             isDark,
                             compact: true,
                             fillHeight: true,
                           ),
                         ),
-                        SizedBox(height: cardGap),
+                        SizedBox(width: cardGap),
                         Expanded(
-                          child: _buildTrafficCard(
-                            isDark,
-                            compact: true,
-                            fillHeight: true,
+                          flex: 3,
+                          child: Column(
+                            children: [
+                              Expanded(
+                                child: _buildQualityCard(
+                                  isDark,
+                                  compact: true,
+                                  fillHeight: true,
+                                ),
+                              ),
+                              SizedBox(height: cardGap),
+                              Expanded(
+                                child: _buildTrafficCard(
+                                  isDark,
+                                  compact: true,
+                                  fillHeight: true,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],
                     ),
                   ),
-                ],
-              ),
+                );
+              },
             ),
           ],
         ),

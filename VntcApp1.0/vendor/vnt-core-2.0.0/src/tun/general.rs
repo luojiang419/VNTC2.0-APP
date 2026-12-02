@@ -152,7 +152,8 @@ fn create_tun(config: DeviceConfig) -> anyhow::Result<AsyncDevice> {
         {
             let tun_name =
                 managed_windows_tun_name(config.tun_name.as_deref().unwrap_or("default"));
-            builder = builder.name(tun_name);
+            let guid = managed_windows_tun_guid(&tun_name);
+            builder = builder.name(tun_name).device_guid(guid);
         }
         #[cfg(not(windows))]
         if let Some(tun_name) = config.tun_name {
@@ -180,6 +181,17 @@ fn create_tun(config: DeviceConfig) -> anyhow::Result<AsyncDevice> {
 
 #[cfg(windows)]
 const MANAGED_WINDOWS_TUN_PREFIX: &str = "VNT-App-TUN-";
+
+#[cfg(windows)]
+fn managed_windows_tun_guid(managed_name: &str) -> u128 {
+    use sha2::{Digest, Sha256};
+
+    // Windows 网卡名不区分大小写。保留此映射，确保重启和升级后沿用同一 GUID。
+    let digest = Sha256::digest(managed_name.to_ascii_lowercase());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).as_uuid().as_u128()
+}
 
 #[cfg(windows)]
 fn managed_windows_tun_name(configured_name: &str) -> String {
@@ -283,6 +295,46 @@ impl Encoder<TransmissionBytes> for BytesCodec {
     fn encode(&mut self, data: TransmissionBytes, buf: &mut BytesMut) -> Result<(), io::Error> {
         buf.reserve(data.len());
         buf.extend_from_slice(&data);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tun_tests {
+    use super::*;
+
+    #[test]
+    fn managed_guid_is_stable_per_adapter() {
+        let guid = |name| managed_windows_tun_guid(&managed_windows_tun_name(name));
+        assert_eq!(guid("default"), 0x088488c7_b0fe_89a0_9a7f_1d12f42c19fa);
+        assert_eq!(guid("DEFAULT"), guid("default"));
+        assert_ne!(guid("cfg-a"), guid("cfg-b"));
+    }
+
+    #[tokio::test]
+    #[ignore = "需要 Windows 管理员权限和可加载的 wintun.dll"]
+    async fn recreating_tun_preserves_windows_interface_identity() -> anyhow::Result<()> {
+        let name = "guid-regression";
+        let managed_name = managed_windows_tun_name(name);
+        let expected = uuid::Uuid::from_u128(managed_windows_tun_guid(&managed_name));
+        for _ in 0..3 {
+            let device = create_tun(DeviceConfig::default().set_tun_name(name.into()))?;
+            assert_eq!(device.name()?, managed_name);
+            let query = format!(
+                "(Get-NetAdapter -IncludeHidden -InterfaceIndex {} -ErrorAction Stop).InterfaceGuid",
+                device.if_index()?
+            );
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &query])
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let actual = uuid::Uuid::parse_str(std::str::from_utf8(&output.stdout)?.trim())?;
+            assert_eq!(actual, expected);
+        }
         Ok(())
     }
 }

@@ -7,6 +7,7 @@ publish = false
 [features]
 default = []
 windows-service-host = ["dep:windows-service", "dep:windows-sys"]
+macos-service-host = []
 
 [lib]
 crate-type = ["staticlib", "cdylib", "rlib"]
