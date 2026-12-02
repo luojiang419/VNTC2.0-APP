@@ -1,8 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:qr_flutter/qr_flutter.dart';
-import 'package:vnt_app/remote_assist/android_web_assist.dart';
+import 'package:vnt_app/widgets/android_controlled_settings.dart';
 import 'package:vnt_app/remote_assist/remote_assist_constants.dart';
 import 'package:vnt_app/remote_assist/remote_assist_manager.dart';
 import 'package:vnt_app/remote_assist/remote_assist_models.dart';
@@ -75,9 +73,11 @@ class RemoteAssistPage extends StatefulWidget {
     super.key,
     this.compactMode = false,
     this.mobileModeChanged,
+    this.mobileActive = true,
   });
 
   final bool compactMode;
+  final bool mobileActive;
   final ValueChanged<bool>? mobileModeChanged;
 
   @override
@@ -481,34 +481,6 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
     }
   }
 
-  Future<void> _toggleControlledService() async {
-    final shouldStop = _manager.health.controlledServiceRunning;
-    try {
-      if (shouldStop) {
-        await _manager.stopControlledService();
-      } else {
-        await _manager.startControlledService();
-      }
-      if (!mounted) {
-        return;
-      }
-      showTopToast(
-        context,
-        shouldStop ? '已停止受控服务' : '已启动受控服务',
-        isSuccess: true,
-      );
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      showTopToast(
-        context,
-        shouldStop ? '停止受控服务失败: $error' : '启动受控服务失败: $error',
-        isSuccess: false,
-      );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -588,12 +560,11 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
                   : MobileAOptions(
                       professional: !widget.compactMode,
                       onModeChanged: widget.mobileModeChanged!,
-                      onControlledSettings:
-                          health.isAndroid && health.supportsControlledRole
-                              ? _openMobileControlled
-                              : null,
                     )),
           const SizedBox(height: 8),
+          if (widget.mobileActive &&
+              defaultTargetPlatform == TargetPlatform.android)
+            AndroidRemoteSetupNotice(health: health),
           if (peers.isEmpty)
             Padding(
                 padding: const EdgeInsets.symmetric(vertical: 12),
@@ -611,154 +582,6 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
                       width: width, child: _buildMobilePeerCard(health, peer)),
               ]);
             }),
-        ],
-      ),
-    );
-  }
-
-  void _openMobileControlled() {
-    showMobileASheet<void>(context,
-        builder: (_) => MobileASheet(
-              title: '本机受控设置',
-              child: AnimatedBuilder(
-                  animation: _manager,
-                  builder: (context, _) {
-                    final status = _manager.health;
-                    Widget permission(
-                            String name, bool granted, VoidCallback? action) =>
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(name),
-                          trailing: TextButton(
-                              onPressed: action,
-                              child: Text(granted ? '已授权' : '设置')),
-                        );
-                    return ListView(shrinkWrap: true, children: [
-                      if (status.localVirtualIps.isNotEmpty)
-                        Text('本机虚拟 IP  ${status.localVirtualIps.join('、')}'),
-                      permission(
-                          '通知权限',
-                          status.notificationPermissionGranted,
-                          () => _manager.requestPermission(RemoteAssistConstants
-                              .androidPermissionNotification)),
-                      permission(
-                          '屏幕录制',
-                          status.screenCapturePermissionGranted,
-                          () => _manager.requestPermission(RemoteAssistConstants
-                              .androidPermissionScreenCapture)),
-                      permission(
-                          '无障碍控制',
-                          status.accessibilitySettingEnabled,
-                          status.accessibilitySettingEnabled
-                              ? null
-                              : () => _manager.openSystemSettings(
-                                  RemoteAssistConstants
-                                      .androidSettingsAccessibility)),
-                      permission(
-                          '悬浮窗',
-                          status.overlayPermissionGranted,
-                          () => _manager.openSystemSettings(
-                              RemoteAssistConstants.androidSettingsOverlay)),
-                      permission(
-                          '电池优化白名单',
-                          status.batteryOptimizationIgnored,
-                          () => _manager.openSystemSettings(
-                              RemoteAssistConstants
-                                  .androidSettingsBatteryOptimization)),
-                      for (final issue in status.issues) Text(issue),
-                      _webInviteControls(status),
-                      FilledButton(
-                          onPressed: status.controlledServiceRunning ||
-                                  status.canStartControlledService
-                              ? _toggleControlledService
-                              : null,
-                          child: Text(status.controlledServiceRunning
-                              ? '停止受控服务'
-                              : '启动受控服务')),
-                    ]);
-                  }),
-            ));
-  }
-
-  Widget _webInviteControls(RemoteAssistHealthStatus status) {
-    return ValueListenableBuilder<AndroidWebAssist?>(
-      valueListenable: AndroidWebAssist.current,
-      builder: (context, session, _) {
-        if (session != null) {
-          return ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('网页协助邀请'),
-            subtitle: const Text('同一 VNT 网络的浏览器可凭链接控制本机，有效期 10 分钟。'),
-            trailing: Wrap(children: [
-              IconButton(
-                tooltip: '查看邀请二维码',
-                icon: const Icon(Icons.qr_code),
-                onPressed: () => _showWebInvite(context, session),
-              ),
-              IconButton(
-                  tooltip: '结束网页协助',
-                  icon: const Icon(Icons.stop_circle_outlined),
-                  onPressed: session.end),
-            ]),
-          );
-        }
-        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text('网页协助'),
-              subtitle:
-                  Text('连接可信 VNT 网络并启动受控服务后，可邀请 iPhone、安卓或电脑浏览器查看和操作本机。')),
-          for (final address in status.localVirtualIps)
-            OutlinedButton.icon(
-              icon: const Icon(Icons.link),
-              label: Text(status.localVirtualIps.length > 1
-                  ? '生成邀请 · $address'
-                  : '生成网页协助邀请'),
-              onPressed: status.screenCapturePermissionGranted &&
-                      status.accessibilityPermissionGranted
-                  ? () async {
-                      try {
-                        await AndroidWebAssist.open(address);
-                      } catch (error) {
-                        if (context.mounted) {
-                          showTopToast(context, '创建网页邀请失败：$error',
-                              isSuccess: false);
-                        }
-                      }
-                    }
-                  : null,
-            ),
-        ]);
-      },
-    );
-  }
-
-  Future<void> _showWebInvite(BuildContext context, AndroidWebAssist session) {
-    final url = session.invite.toString();
-    return showDialog<void>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: const Text('扫码打开网页协助'),
-        content: SingleChildScrollView(
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            SizedBox.square(
-              dimension: 192,
-              child: QrImageView(data: url, backgroundColor: Colors.white),
-            ),
-            const SizedBox(height: 12),
-            SelectableText(url),
-          ]),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dialog), child: const Text('关闭')),
-          FilledButton(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: url));
-                if (dialog.mounted) Navigator.pop(dialog);
-                if (context.mounted) showTopToast(context, '已复制网页协助邀请');
-              },
-              child: const Text('复制链接')),
         ],
       ),
     );
@@ -1050,7 +873,7 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
                   child: ElevatedButton.icon(
                     onPressed: health.controlledServiceRunning ||
                             health.canStartControlledService
-                        ? _toggleControlledService
+                        ? () => toggleRemoteControlledService(context)
                         : null,
                     icon: Icon(
                       health.controlledServiceRunning
@@ -1247,7 +1070,7 @@ class _RemoteAssistPageState extends State<RemoteAssistPage> {
                   onPressed: health.runtimeAvailable &&
                           (health.controlledServiceRunning ||
                               health.canStartControlledService)
-                      ? _toggleControlledService
+                      ? () => toggleRemoteControlledService(context)
                       : null,
                   icon: Icon(
                     health.controlledServiceRunning

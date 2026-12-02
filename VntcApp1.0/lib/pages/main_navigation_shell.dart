@@ -1517,6 +1517,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
           RemoteAssistPage(
             compactMode: !_experienceMode.isProfessional,
             mobileModeChanged: _changeProfessionalMode,
+            mobileActive: _selectedIndex == _remoteAssistIndex,
           ),
         ],
       );

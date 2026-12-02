@@ -1,3 +1,7 @@
+import 'package:vnt_app/theme/app_theme.dart';
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vnt_app/widgets/android_controlled_settings.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vnt_app/remote_assist/remote_assist_constants.dart';
 import 'package:vnt_app/remote_assist/remote_assist_health_service.dart';
@@ -50,11 +54,45 @@ void main() {
       notificationPermissionGranted: notificationPermissionGranted,
       screenCapturePermissionGranted: screenCapturePermissionGranted,
       accessibilityPermissionGranted: accessibilityPermissionGranted,
+      accessibilitySettingEnabled: accessibilityPermissionGranted,
       overlayPermissionGranted: overlayPermissionGranted,
       batteryOptimizationIgnored: batteryOptimizationIgnored,
       issues: const <String>[],
     );
   }
+
+  testWidgets('远控首次进入提示，已配置再次进入隐藏，权限丢失重新显示', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    Future<void> enter(bool granted) async {
+      await tester.pumpWidget(MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+              body: AndroidRemoteSetupNotice(
+            health: buildStatus(
+              platform: RemoteAssistPlatform.android,
+              controlledServiceRunning: true,
+              portListening: true,
+              screenCapturePermissionGranted: granted,
+              accessibilityPermissionGranted: true,
+              vntConnected: false,
+            ),
+          ))));
+      await tester.pumpAndSettle();
+    }
+
+    await enter(true);
+    expect(find.text('本机远控已就绪'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await enter(true);
+    expect(find.text('进入设置'), findsNothing);
+    await enter(false);
+    expect(find.text('进入设置'), findsOneWidget);
+    await tester.tap(find.text('进入设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('远控配置'), findsOneWidget);
+    expect(find.text('无障碍控制'), findsOneWidget);
+    expect(find.text('屏幕录制'), findsOneWidget);
+  });
 
   test('installationModeDescription reflects managed install state', () {
     final status = buildStatus(

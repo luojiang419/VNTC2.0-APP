@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:vnt_app/widgets/android_controlled_settings.dart';
 import 'package:vnt_app/remote_assist/remote_assist_manager.dart';
 import 'package:vnt_app/theme/app_theme_tokens.dart';
 import 'package:vnt_app/theme/theme_provider.dart';
@@ -7,14 +9,10 @@ import 'package:vnt_app/widgets/mobile_a_surface.dart';
 
 class MobileAOptions extends StatelessWidget {
   const MobileAOptions(
-      {super.key,
-      required this.professional,
-      required this.onModeChanged,
-      this.onControlledSettings});
+      {super.key, required this.professional, required this.onModeChanged});
 
   final bool professional;
   final ValueChanged<bool> onModeChanged;
-  final VoidCallback? onControlledSettings;
 
   Future<void> _open(BuildContext context, BuildContext anchorContext) async {
     final anchor = anchorContext.findRenderObject()! as RenderBox;
@@ -71,10 +69,10 @@ class MobileAOptions extends StatelessWidget {
                   onTap: () => Navigator.pop(sheetContext, 'code'),
                 ),
               ),
-            if (onControlledSettings != null)
+            if (defaultTargetPlatform == TargetPlatform.android)
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('本机受控设置'),
+                title: const Text('远控配置'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.pop(sheetContext, 'controlled'),
               ),
@@ -92,7 +90,7 @@ class MobileAOptions extends StatelessWidget {
           await _open(context, anchorContext);
         }
       case 'controlled':
-        onControlledSettings?.call();
+        await showAndroidControlledSettings(context);
     }
   }
 
