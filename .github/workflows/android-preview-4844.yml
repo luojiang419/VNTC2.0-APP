@@ -1,0 +1,47 @@
+name: Android 4.8.44 体验包官方签名
+on:
+  push:
+    branches: [release/android-preview-4.8.44]
+    paths: [.github/workflows/android-preview-4844.yml]
+permissions:
+  contents: write
+jobs:
+  sign:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      PREVIEW_TAG: android-4.8.44-preview.1
+      INPUT_APK: VNTC-4.8.44-arm64-release-unsigned.apk
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c2d53ba7313d81fa08a77809c707eae94cbea77c
+          persist-credentials: false
+      - name: 核对草稿和本地验机所用的构建输入
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $draft = gh release view $env:PREVIEW_TAG --repo $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft
+          if ($draft -ne 'true') { throw '仅对本次发布草稿签名' }
+          gh release download $env:PREVIEW_TAG --repo $env:GITHUB_REPOSITORY --pattern $env:INPUT_APK
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $env:INPUT_APK).Hash -ne '9B9A18307BA8FE39A9EA30E6082C56A0D4C3FB0A53FF9B8C364D930F86DAAA46') { throw '输入文件哈希不符' }
+          if (!(Test-Path "$env:ANDROID_HOME/build-tools/36.0.0/lib/apksigner.jar")) {
+            & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'build-tools;36.0.0'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: 用仓库固定的官方证书签署 APK
+        env:
+          VNT_ANDROID_OFFICIAL_KEYSTORE_BASE64: ${{ secrets.VNT_ANDROID_OFFICIAL_KEYSTORE_BASE64 }}
+          VNT_ANDROID_OFFICIAL_KEYSTORE_PASSWORD_PLAIN: ${{ secrets.VNT_ANDROID_OFFICIAL_KEYSTORE_PASSWORD_PLAIN }}
+        run: |
+          ./VntcApp1.0/scripts/export_android_brand_package.ps1 -InputApk (Resolve-Path $env:INPUT_APK).Path -OutputDirectory "$env:RUNNER_TEMP/signed" -Version 4.8.44
+      - name: 校验原生库并上传已签名文件到草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $final = "$env:RUNNER_TEMP/VNTC-4.8.44-arm64.apk"
+          Copy-Item "$env:RUNNER_TEMP/signed/VNT_App_4.8.44_Android_arm64_Brand_Master.apk" $final
+          python VntcApp1.0/scripts/verify_android_16kb_alignment.py $final
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release upload $env:PREVIEW_TAG $final --repo $env:GITHUB_REPOSITORY
