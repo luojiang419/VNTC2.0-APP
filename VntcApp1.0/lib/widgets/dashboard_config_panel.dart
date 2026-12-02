@@ -322,7 +322,7 @@ class _DashboardConfigPanelState extends State<DashboardConfigPanel> {
                   ),
                 ),
                 child: Text(
-                  'Android / iOS 受系统单 VPN 通道限制，一次只能连接一个配置。',
+                  '当前连接模式一次只能连接一个配置。',
                   style: TextStyle(
                     color: tokens.textPrimary,
                     fontSize: context.fontSmall,

@@ -341,7 +341,7 @@ class _DashboardPageState extends State<DashboardPage> {
               if (result.platformLimited) ...[
                 SizedBox(height: context.spacingSmall),
                 const Text(
-                  'Android / iOS 受系统单 VPN 通道限制，本次只处理一个配置。',
+                  '当前连接模式一次只处理一个配置。',
                 ),
               ],
               if (result.failures.isNotEmpty) ...[

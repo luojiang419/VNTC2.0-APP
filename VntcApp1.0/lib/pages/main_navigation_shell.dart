@@ -542,7 +542,7 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
     if (!vntManager.supportMultiple() &&
         activeConfig != null &&
         activeConfig.itemKey != config.itemKey) {
-      final message = '移动端受系统单 VPN 通道限制，请先断开“${activeConfig.configName}”';
+      final message = '当前连接模式一次只能连接一个配置，请先断开“${activeConfig.configName}”';
       if (mounted && showImmediateResult) {
         showTopToast(context, message, isSuccess: false);
       }
@@ -1478,21 +1478,10 @@ class _MainNavigationShellState extends State<MainNavigationShell> {
           onNavigateToSettings: () =>
               setState(() => _selectedIndex = _settingsIndex),
           onDisconnect: () async {
-            // 获取所有连接的key
-            final keys = vntManager.map.keys.toList();
-
-            // 断开所有连接
-            for (var key in keys) {
-              await vntManager.remove(key);
-            }
+            await vntManager.removeAll();
 
             if (mounted) {
               setState(() => _selectedConfig = null);
-            }
-
-            // 更新 Android 磁贴和小组件
-            if (Platform.isAndroid) {
-              VntAppCall.updateWidgetAndTile(false);
             }
 
             // 更新系统托盘

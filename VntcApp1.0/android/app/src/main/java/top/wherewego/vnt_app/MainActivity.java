@@ -34,12 +34,11 @@ import java.util.Map;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
-import top.wherewego.vnt_app.vpn.DeviceConfig;
-import top.wherewego.vnt_app.vpn.MyVpnService;
 
 public class MainActivity extends FlutterActivity {
     private static final String TAG = "MainActivity";
     private static final int VPN_REQUEST_CODE = 1;
+    private MethodChannel.Result pendingVpnPermission;
     private static final int CREATE_FILE_REQUEST_CODE = 2;
     private static final int NOTIFICATION_PERMISSION_REQUEST_CODE = 3;
     private static final int RUSTDESK_PERMISSION_REQUEST_CODE = 4;
@@ -231,17 +230,14 @@ public class MainActivity extends FlutterActivity {
         // VPN Channel
         FlutterMethodChannel.init(flutterEngine, new FlutterMethodChannel.Callback() {
             @Override
-            public int startVpn(DeviceConfig config) {
-                startVpnService(config);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    MyTileService.setState(true);
+            public void prepareVpn(MethodChannel.Result result) {
+                Intent permission = VpnService.prepare(MainActivity.this);
+                if (permission == null) {
+                    result.success(true);
+                } else {
+                    pendingVpnPermission = result;
+                    startActivityForResult(permission, VPN_REQUEST_CODE);
                 }
-                return 0;
-            }
-
-            @Override
-            public void stopVpn() {
-                MyVpnService.stopVpn();
             }
 
             @Override
@@ -788,20 +784,6 @@ public class MainActivity extends FlutterActivity {
         startActivityForResult(intent, CREATE_FILE_REQUEST_CODE);
     }
 
-    private void startVpnService(DeviceConfig config) {
-        MyVpnService.pendingConfig = config;
-        // 每次启动都重新检查权限，这样如果有其他 VPN 运行，系统会弹窗让用户选择
-        Intent intent = VpnService.prepare(this);
-        if (intent != null) {
-            // 需要用户授权，系统会提示断开其他 VPN
-            startActivityForResult(intent, VPN_REQUEST_CODE);
-        } else {
-            // 已有权限，直接启动
-            Intent serviceIntent = new Intent(this, MyVpnService.class);
-            ContextCompat.startForegroundService(this, serviceIntent);
-        }
-    }
-
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == RUSTDESK_OVERLAY_PERMISSION_REQUEST_CODE
@@ -814,11 +796,10 @@ public class MainActivity extends FlutterActivity {
         } else if (requestCode == APK_INSTALL_PERMISSION_REQUEST_CODE) {
             resumePendingApkInstall();
         } else if (requestCode == VPN_REQUEST_CODE) {
-            if (resultCode == RESULT_OK) {
-                Intent serviceIntent = new Intent(this, MyVpnService.class);
-                ContextCompat.startForegroundService(this, serviceIntent);
-            } else {
-                FlutterMethodChannel.callError("User denied VPN authorization", null);
+            MethodChannel.Result permission = pendingVpnPermission;
+            pendingVpnPermission = null;
+            if (permission != null) {
+                permission.success(resultCode == RESULT_OK);
             }
         } else if (requestCode == CREATE_FILE_REQUEST_CODE) {
             if (resultCode == RESULT_OK && data != null) {

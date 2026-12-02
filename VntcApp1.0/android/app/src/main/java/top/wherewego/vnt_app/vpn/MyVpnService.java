@@ -6,245 +6,216 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.system.OsConstants;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.List;
 
+import io.flutter.plugin.common.MethodChannel;
 import top.wherewego.vnt_app.FlutterMethodChannel;
 import top.wherewego.vnt_app.MainActivity;
-import top.wherewego.vnt_app.MyTileService;
 import top.wherewego.vnt_app.R;
 import top.wherewego.vnt_app.VntNotificationService;
-import top.wherewego.vnt_app.VntWidget;
 
 public class MyVpnService extends VpnService {
     private static final String TAG = "MyVpnService";
-    private static final Object VPN_INTERFACE_LOCK = new Object();
+    private static final ArrayDeque<NetworkRequest> pendingStarts = new ArrayDeque<>();
+    private static MyVpnService service;
 
-    private static ParcelFileDescriptor vpnInterface;
-    private static volatile MyVpnService vpnService;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private HandlerThread worker;
+    private Handler operations;
+    private VpnPacketRouter router;
+    private boolean foreground;
+    private int networkOperations;
 
-    private volatile boolean foregroundStarted;
-    private volatile boolean starting;
-    private volatile boolean stopping;
-    private volatile boolean stopRequested;
-
-    public static volatile DeviceConfig pendingConfig;
-
-
-    @Override
-    public synchronized int onStartCommand(Intent intent, int flags, int startId) {
-        if (!foregroundStarted) {
-            FlutterMethodChannel.callError("VPN 前台服务启动失败", null);
-            stopSelf();
-            return START_NOT_STICKY;
+    public static void addNetwork(Context context, int id, DeviceConfig config,
+                                  MethodChannel.Result result) {
+        NetworkRequest request = new NetworkRequest(id, config, result);
+        if (service != null && service.foreground) {
+            service.addNetwork(request);
+            return;
         }
-
-        final DeviceConfig config = pendingConfig;
-        pendingConfig = null;
-        if (config == null) {
-            Log.e(TAG, "启动 VPN 失败：缺少配置");
-            FlutterMethodChannel.callError("启动 VPN 失败：缺少 VPN 配置", null);
-            if (!hasActiveInterface()) {
-                stopRequested = true;
-                stopSelf();
-            }
-            return START_NOT_STICKY;
-        }
-        if (stopping || stopRequested) {
-            FlutterMethodChannel.callError("VPN 正在停止，请稍后重试", null);
-            return START_NOT_STICKY;
-        }
-        if (starting) {
-            FlutterMethodChannel.callError("VPN 正在启动，请勿重复连接", null);
-            return START_NOT_STICKY;
-        }
-
-        starting = true;
-        new Thread(() -> {
+        pendingStarts.add(request);
+        if (pendingStarts.size() == 1) {
             try {
-                int fd = startVpn(config);
-                if (stopRequested || stopping) {
-                    throw new IOException("VPN 启动已取消");
-                }
-                FlutterMethodChannel.callSuccess(fd);
-            } catch (SecurityException e) {
-                Log.e(TAG, "VPN conflict - another VPN is active", e);
-                FlutterMethodChannel.callError("检测到其他 VPN 正在运行，请先断开其他 VPN 后重试", e);
-                stopRequested = true;
-                stopSelf();
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to start VPN: " + config, e);
-                FlutterMethodChannel.callError("启动 VPN 失败: " + e.getMessage(), e);
-                stopRequested = true;
-                stopSelf();
-            } finally {
-                starting = false;
+                ContextCompat.startForegroundService(context, new Intent(context, MyVpnService.class));
+            } catch (RuntimeException e) {
+                failPendingStarts(e);
             }
-        }, "vnt-vpn-start").start();
-        return START_NOT_STICKY;
+        }
+    }
+
+    public static void removeNetwork(int id, MethodChannel.Result result) {
+        updateNetworks(result, router -> {
+            router.removeNetwork(id);
+            return null;
+        });
+    }
+
+    public static void removeAllNetworks(MethodChannel.Result result) {
+        updateNetworks(result, router -> {
+            router.close();
+            return null;
+        });
+    }
+
+    private static void updateNetworks(MethodChannel.Result result, NetworkOperation operation) {
+        MyVpnService current = service;
+        if (current == null || !current.foreground) {
+            result.success(null);
+            return;
+        }
+        current.runOperation(result, operation);
+    }
+
+    public static boolean protectSocketFd(int fd) {
+        return service != null && service.protect(fd);
     }
 
     @Override
     public void onCreate() {
         super.onCreate();
-        vpnService = this;
-        try {
-            createNotificationChannel();
-            startForeground(
-                    VntNotificationService.NOTIFICATION_ID,
-                    buildForegroundNotification()
-            );
-            foregroundStarted = true;
-            Log.i(TAG, "VPN 前台服务已启动");
-        } catch (Exception e) {
-            foregroundStarted = false;
-            stopRequested = true;
-            Log.e(TAG, "VPN 前台服务启动失败", e);
-            FlutterMethodChannel.callError("VPN 前台服务启动失败: " + e.getMessage(), e);
-            stopSelf();
-        }
-    }
-
-    public static void stopVpn() {
-        MyVpnService service = vpnService;
-        if (service != null) {
-            service.stopRequested = true;
-            service.stopVpnInternal();
-        } else {
-            closeVpnInterface();
-        }
-    }
-
-    public static boolean protectSocketFd(int fd) {
-        return vpnService != null && fd > 0 && vpnService.protect(fd);
-    }
-
-    private int startVpn(DeviceConfig config)
-            throws PackageManager.NameNotFoundException, IOException {
-        closeVpnInterface();
-
-        Builder builder = new Builder();
-        String ip = IpUtils.intToIpAddress(config.virtualIp);
-        int prefixLength = IpUtils.subnetMaskToPrefixLength(config.virtualNetmask);
-        String ipRoute = IpUtils.intToIpAddress(config.virtualGateway & config.virtualNetmask);
-        builder
-                .allowFamily(OsConstants.AF_INET)
-                .allowFamily(OsConstants.AF_INET6)
-                .setBlocking(false)
-                .setMtu(config.mtu)
-                .addAddress(ip, prefixLength)
-                .addRoute(ipRoute, prefixLength);
-        if (config.externalRoute != null) {
-            for (DeviceConfig.Route routeItem : config.externalRoute) {
-                int routePrefixLength = IpUtils.subnetMaskToPrefixLength(routeItem.netmask);
-                String routeDest = IpUtils.intToIpAddress(routeItem.destination);
-                builder.addRoute(routeDest, routePrefixLength);
-            }
-        }
-        try {
-            ParcelFileDescriptor establishedInterface = builder
-                    .setSession(getString(R.string.app_name))
-                    .establish();
-            if (establishedInterface == null) {
-                // establish() 返回 null 说明有其他 VPN 正在运行
-                Log.e(TAG, "VPN establish failed - another VPN may be active");
-                throw new SecurityException("无法建立 VPN 连接。请先断开其他 VPN 应用，然后重试。");
-            }
-            synchronized (VPN_INTERFACE_LOCK) {
-                if (stopRequested || stopping) {
-                    establishedInterface.close();
-                    throw new IOException("VPN 启动已取消");
-                }
-                vpnInterface = establishedInterface;
-                return establishedInterface.getFd();
-            }
-        } catch (SecurityException e) {
-            Log.e(TAG, "Security exception - another VPN is active", e);
-            throw e;
-        } catch (Exception e) {
-            Log.e(TAG, "Error establishing VPN interface", e);
-            throw e;
-        }
+        service = this;
+        worker = new HandlerThread("vnt-vpn");
+        worker.start();
+        operations = new Handler(worker.getLooper());
+        router = new VpnPacketRouter(worker.getLooper().getQueue(), this::establish,
+                () -> main.post(this::stopFromSystem));
     }
 
     @Override
-    public void onDestroy() {
-        boolean shouldNotifyFlutter = !stopRequested;
-        foregroundStarted = false;
-        closeVpnInterface();
-        if (vpnService == this) {
-            vpnService = null;
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        try {
+            if (!foreground) {
+                createNotificationChannel();
+                startForeground(VntNotificationService.NOTIFICATION_ID, buildForegroundNotification());
+                foreground = true;
+            }
+            while (!pendingStarts.isEmpty()) {
+                addNetwork(pendingStarts.removeFirst());
+            }
+        } catch (RuntimeException e) {
+            failPendingStarts(e);
+            stopSelf();
         }
-        stopForeground(true);
-        super.onDestroy();
-        if (shouldNotifyFlutter && FlutterMethodChannel.initialized()) {
-            FlutterMethodChannel.stopVnt();
+        return START_NOT_STICKY;
+    }
+
+    private void addNetwork(NetworkRequest request) {
+        runOperation(request.result, router -> router.addNetwork(request.id, request.config));
+    }
+
+    private void runOperation(MethodChannel.Result result, NetworkOperation operation) {
+        networkOperations++;
+        operations.post(() -> {
+            try {
+                Object value = operation.run(router);
+                completeOperation(result, value, null, router.isEmpty());
+            } catch (Exception e) {
+                completeOperation(result, null, e, router.isEmpty());
+            }
+        });
+    }
+
+    private void completeOperation(MethodChannel.Result result, Object value, Exception error,
+                                   boolean empty) {
+        main.post(() -> {
+            networkOperations--;
+            if (empty && networkOperations == 0 && foreground) {
+                foreground = false;
+                stopForeground(true);
+                stopSelf();
+            }
+            if (error == null) {
+                result.success(value);
+            } else {
+                reportError(result, error);
+            }
+        });
+    }
+
+    private ParcelFileDescriptor establish(List<DeviceConfig> configs) throws IOException {
+        Builder builder = new Builder()
+                .allowFamily(OsConstants.AF_INET)
+                .allowFamily(OsConstants.AF_INET6)
+                .setBlocking(false)
+                .setSession(getString(R.string.app_name));
+        int mtu = Integer.MAX_VALUE;
+        for (DeviceConfig config : configs) {
+            mtu = Math.min(mtu, config.mtu);
+            builder.addAddress(IpUtils.intToIpAddress(config.virtualIp),
+                    config.virtualNetwork.prefixLength());
+            for (DeviceConfig.Route route : config.routes) {
+                builder.addRoute(IpUtils.intToIpAddress(route.destination()), route.prefixLength());
+            }
         }
-        Log.i(TAG, "VPN 服务已销毁，资源已释放");
+        ParcelFileDescriptor tunnel = builder.setMtu(mtu).establish();
+        if (tunnel == null) {
+            throw new IOException("Android VPN 授权已失效");
+        }
+        return tunnel;
     }
 
     @Override
     public void onRevoke() {
-        Log.w(TAG, "VPN 授权被系统撤销");
-        if (FlutterMethodChannel.initialized()) {
-            FlutterMethodChannel.stopVnt();
-        }
-        stopRequested = true;
-        stopVpnInternal();
-        super.onRevoke();
+        main.post(this::stopFromSystem);
     }
 
-    private synchronized void stopVpnInternal() {
-        if (stopping) {
+    private void stopFromSystem() {
+        if (!foreground) {
             return;
         }
-        stopping = true;
-        closeVpnInterface();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            MyTileService.setState(false);
-        }
-        VntWidget.updateAllWidgets(this);
-        VntNotificationService.updateNotification(this);
+        foreground = false;
         stopForeground(true);
-        foregroundStarted = false;
         stopSelf();
+        FlutterMethodChannel.stopVnt();
     }
 
-    private static boolean hasActiveInterface() {
-        synchronized (VPN_INTERFACE_LOCK) {
-            return vpnInterface != null;
+    @Override
+    public void onDestroy() {
+        boolean notifyFlutter = foreground;
+        foreground = false;
+        if (service == this) {
+            service = null;
+        }
+        operations.post(() -> {
+            router.close();
+            worker.quitSafely();
+        });
+        super.onDestroy();
+        if (notifyFlutter) {
+            FlutterMethodChannel.stopVnt();
         }
     }
 
-    private static void closeVpnInterface() {
-        synchronized (VPN_INTERFACE_LOCK) {
-            if (vpnInterface == null) {
-                return;
-            }
-            try {
-                vpnInterface.close();
-            } catch (IOException e) {
-                Log.e(TAG, "Error closing VPN interface", e);
-            } finally {
-                vpnInterface = null;
-            }
+    private static void failPendingStarts(Exception error) {
+        while (!pendingStarts.isEmpty()) {
+            reportError(pendingStarts.removeFirst().result, error);
         }
+    }
+
+    private static void reportError(MethodChannel.Result result, Exception error) {
+        Log.w(TAG, "更新 VPN 失败", error);
+        result.error("VPN_ERROR", error.getMessage(), null);
     }
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return;
         }
-        NotificationManager manager =
-                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        NotificationManager manager = getSystemService(NotificationManager.class);
         NotificationChannel channel = new NotificationChannel(
                 VntNotificationService.CHANNEL_ID,
                 getString(R.string.notification_channel_name),
@@ -256,19 +227,10 @@ public class MyVpnService extends VpnService {
     }
 
     private Notification buildForegroundNotification() {
-        Intent openAppIntent = new Intent(this, MainActivity.class);
-        openAppIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        int pendingIntentFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            pendingIntentFlags |= PendingIntent.FLAG_IMMUTABLE;
-        }
+        Intent openApp = new Intent(this, MainActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent contentIntent = PendingIntent.getActivity(
-                this,
-                0,
-                openAppIntent,
-                pendingIntentFlags
-        );
-
+                this, 0, openApp, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new NotificationCompat.Builder(this, VntNotificationService.CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_icon)
                 .setContentTitle(getString(R.string.app_name))
@@ -279,5 +241,11 @@ public class MyVpnService extends VpnService {
                 .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build();
+    }
+
+    private record NetworkRequest(int id, DeviceConfig config, MethodChannel.Result result) {}
+
+    private interface NetworkOperation {
+        Object run(VpnPacketRouter router) throws Exception;
     }
 }

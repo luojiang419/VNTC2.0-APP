@@ -1,8 +1,13 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter/material.dart';
+import 'package:vnt_app/src/rust/api/vnt_api.dart';
 import 'package:vnt_app/vnt/vnt_manager.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   test('VntManager 连接变化监听器可以添加、去重和移除', () {
     final manager = VntManager();
     var calls = 0;
@@ -78,10 +83,10 @@ void main() {
     expect(gate.isCreating, isFalse);
   });
 
-  test('VntManager 对 Android 和 iOS 明确关闭多连接能力', () {
+  test('VntManager 启用 Android 多连接并保留 iOS 单连接', () {
     expect(
       VntManager.supportsMultipleForPlatform(TargetPlatform.android),
-      isFalse,
+      isTrue,
     );
     expect(
       VntManager.supportsMultipleForPlatform(TargetPlatform.iOS),
@@ -91,6 +96,55 @@ void main() {
       VntManager.supportsMultipleForPlatform(TargetPlatform.windows),
       isTrue,
     );
+  });
+
+  test('并发连接共用一次 VPN 授权，各自取得独立的数据端点', () async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final permission = Completer<bool>();
+    final requests = <MethodCall>[];
+    messenger.setMockMethodCallHandler(VntAppCall.channel, (call) async {
+      requests.add(call);
+      switch (call.method) {
+        case 'prepareVpn':
+          return permission.future;
+        case 'addVpnNetwork':
+          return (call.arguments as Map)['id'];
+        case 'removeVpnNetwork':
+          return null;
+        default:
+          throw MissingPluginException(call.method);
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(
+          VntAppCall.channel,
+          null,
+        ));
+    const device = RustDeviceConfig(
+      virtualIp: '10.84.10.2',
+      virtualNetmask: '255.255.255.0',
+      virtualGateway: '10.84.10.1',
+      virtualNetwork: '10.84.10.0',
+      externalRoute: [],
+    );
+    final first = VntAppCall.nextVpnId();
+    final second = VntAppCall.nextVpnId();
+    final connecting = Future.wait([
+      VntAppCall.addVpnNetwork(first, 'A', device, 1400),
+      VntAppCall.addVpnNetwork(second, 'B', device, 1400),
+    ]);
+    expect(requests.map((call) => call.method), ['prepareVpn']);
+
+    permission.complete(true);
+    expect(await connecting, [first, second]);
+    expect(requests.skip(1).map((call) => call.method),
+        ['addVpnNetwork', 'addVpnNetwork']);
+    expect(requests.skip(1).map((call) => (call.arguments as Map)['name']),
+        ['A', 'B']);
+
+    await VntAppCall.removeVpnNetwork(first);
+    expect(requests.last.method, 'removeVpnNetwork');
+    expect(requests.last.arguments, first);
   });
 
   test('VntConnectionGate 会让创建完成前的取消生效', () {
